@@ -99,6 +99,3 @@ cargo test -p sync-core -p sync-server
 # Empacotar executável Windows + Linux localmente (Windows PowerShell)
 .\Empacotar_Release.bat
 ```
-
-### Publicar a página explicativa no GitHub Pages
-Depois de subir este repositório para o GitHub, vá em **Settings → Pages → Source: Deploy from a branch → Branch `main` / pasta `/docs`** para publicar automaticamente [`docs/index.html`](docs/index.html) como site do projeto.
