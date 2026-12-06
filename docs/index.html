@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CineSync WASM — Assista Junto em Sincronia Real (Open Source)</title>
+  <style>
+    :root {
+      --bg: #070707;
+      --surface: #0f0f0f;
+      --surface-2: #151515;
+      --border: rgba(255, 255, 255, 0.1);
+      --border-strong: rgba(255, 255, 255, 0.24);
+      --text: #f2f2f2;
+      --muted: #8a8a8a;
+      --white: #ffffff;
+      --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+      --font: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 15px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--white); text-decoration: underline; text-underline-offset: 3px; }
+    a:hover { opacity: 0.8; }
+    code {
+      font-family: var(--mono);
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--border);
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.88em;
+      color: #ebebeb;
+    }
+    pre {
+      font-family: var(--mono);
+      background: #0b0b0b;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-size: 13px;
+      color: #e5e5e5;
+      margin: 10px 0;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 0 22px; }
+
+    header.nav {
+      position: sticky;
+      top: 0;
+      background: rgba(7, 7, 7, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      z-index: 20;
+    }
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 58px;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      text-decoration: none;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--white); }
+    .brand span { color: var(--muted); font-weight: 400; }
+    .nav-links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; }
+    .nav-links a { text-decoration: none; color: var(--muted); }
+    .nav-links a:hover { color: var(--white); }
+
+    .hero {
+      padding: 72px 0 54px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pill {
+      display: inline-block;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #d4d4d4;
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      padding: 4px 12px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      font-size: clamp(30px, 5vw, 46px);
+      font-weight: 600;
+      letter-spacing: -0.035em;
+      line-height: 1.15;
+      margin-bottom: 16px;
+      color: var(--white);
+    }
+    .lead {
+      font-size: 16.5px;
+      color: var(--muted);
+      max-width: 700px;
+      margin-bottom: 26px;
+    }
+    .cta-row { display: flex; gap: 10px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 18px;
+      border-radius: 7px;
+      font-size: 13.5px;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid var(--border-strong);
+      transition: background 0.15s, color 0.15s;
+    }
+    .btn-primary { background: var(--white); color: #080808; border-color: var(--white); }
+    .btn-primary:hover { opacity: 0.9; }
+    .btn-ghost { background: transparent; color: var(--text); }
+    .btn-ghost:hover { background: var(--surface-2); opacity: 1; }
+
+    section.block {
+      padding: 52px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    h2 {
+      font-size: 24px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      margin-bottom: 10px;
+      color: var(--white);
+    }
+    .sub { color: var(--muted); margin-bottom: 24px; max-width: 720px; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+    }
+    .card h3 {
+      font-size: 15.5px;
+      font-weight: 600;
+      color: var(--white);
+      margin-bottom: 8px;
+    }
+    .card p { color: var(--muted); font-size: 13.5px; }
+
+    .steps {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .steps li {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: 13.5px;
+      color: #d8d8d8;
+    }
+    .step-num {
+      width: 24px;
+      height: 24px;
+      flex-shrink: 0;
+      border-radius: 50%;
+      background: var(--white);
+      color: #080808;
+      font-size: 12px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      margin-top: 1px;
+    }
+
+    .notice {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-left: 3px solid var(--white);
+      border-radius: 8px;
+      padding: 20px 22px;
+    }
+    .notice h3 { font-size: 16px; margin-bottom: 8px; color: var(--white); }
+    .notice ul { padding-left: 18px; color: #cfcfcf; font-size: 13.5px; display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+
+    .tag-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+    .tag {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #cfcfcf;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 3px 9px;
+      border-radius: 4px;
+    }
+
+    footer {
+      padding: 36px 0 54px;
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="wrap nav-inner">
+      <a href="#" class="brand"><span class="dot"></span>CineSync <span>WASM</span></a>
+      <nav class="nav-links">
+        <a href="#ideia">A Ideia</a>
+        <a href="#como-usar">Como Usar</a>
+        <a href="#chamada">Chamada de Voz</a>
+        <a href="#licenca">Open Source</a>
+        <a href="#contribuir">Contribuir</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- HERO -->
+    <section class="hero">
+      <span class="pill">Open Source · Uso Não Comercial · Windows &amp; Linux</span>
+      <h1>Assista filmes e vídeos juntos pelo navegador com reações sincronizadas.</h1>
+      <p class="lead">
+        O <strong>CineSync WASM</strong> transforma o seu próprio computador em uma sala privada de cinema sincronizado.
+        Carregue arquivos <code>.mkv</code>, <code>.mp4</code>, <code>.mpk</code>, legendas <code>.srt</code>, vídeos do
+        <strong>YouTube</strong> ou links do <strong>Google Drive</strong> e envie um link de convite — seus amigos entram direto pelo navegador, sem instalar nada.
+      </p>
+      <div class="cta-row">
+        <a href="#como-usar" class="btn btn-primary">Como baixar e usar (sem programar)</a>
+        <a href="#licenca" class="btn btn-ghost">Aviso Open Source &amp; Licença</a>
+      </div>
+      <div class="tag-row">
+        <span class="tag">Rust + WebAssembly</span>
+        <span class="tag">Relógio NTP + PLL</span>
+        <span class="tag">Pré-buffer 15s + Download Contínuo</span>
+        <span class="tag">Lab de Chamada de Áudio</span>
+        <span class="tag">Modo Player Tela Cheia</span>
+      </div>
+    </section>
+
+    <!-- A IDEIA -->
+    <section id="ideia" class="block">
+      <h2>Qual é a ideia do CineSync?</h2>
+      <p class="sub">
+        Quem já tentou assistir a um filme em chamada de voz (Discord, WhatsApp, Meet) conhece o problema: compartilhar tela derruba a qualidade e o FPS, enquanto dar "1, 2, 3, play!" sempre deixa alguém segundos adiantado dando spoiler da cena.
+      </p>
+      <div class="grid-3">
+        <div class="card">
+          <h3>Qualidade original, sem servidor pago</h3>
+          <p>O servidor roda localmente no PC do Host em um único executável leve (~8 MB). Não precisa criar conta, pagar assinatura nem subir seus arquivos para terceiros.</p>
+        </div>
+        <div class="card">
+          <h3>Sincronia real em milissegundos</h3>
+          <p>Um motor em Rust + WebAssembly mede o relógio da sala (estilo NTP), espera todos carregarem 15s de buffer antes do Play e corrige micro-desvios ajustando suavemente a velocidade sem travar o áudio.</p>
+        </div>
+        <div class="card">
+          <h3>Feito para chamadas de áudio</h3>
+          <p>Inclui compensação individual para fone Bluetooth/TV, pulso audiovisual (Bip + Flash) e teste de reação para garantir que todos riam ou se assustem no mesmo instante na call.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- COMO USAR -->
+    <section id="como-usar" class="block">
+      <h2>Como usar (passo a passo para qualquer pessoa)</h2>
+      <p class="sub">
+        Você <strong>não precisa saber programar</strong> nem instalar Rust, Node ou extensões. Apenas quem vai criar a sala (o <strong>Host</strong>) baixa o pacote; os convidados só clicam no link.
+      </p>
+
+      <div class="grid-2">
+        <!-- WINDOWS -->
+        <div class="card">
+          <h3>Windows (Modo Host)</h3>
+          <ol class="steps">
+            <li>
+              <span class="step-num">1</span>
+              <div>Baixe o pacote <strong>CineSync-Windows-x64.zip</strong> na aba <strong>Releases</strong> do GitHub e extraia a pasta em qualquer lugar (ex.: Área de Trabalho ou Downloads).</div>
+            </li>
+            <li>
+              <span class="step-num">2</span>
+              <div>Dê <strong>duplo clique</strong> em <code>Iniciar_Com_Link_Publico.bat</code> (para amigos pela internet) ou em <code>Iniciar_Servidor.bat</code> (se estiverem no mesmo Wi-Fi).</div>
+            </li>
+            <li>
+              <span class="step-num">3</span>
+              <div>Mantenha a janela preta aberta. Seu navegador vai abrir automaticamente em <code>http://127.0.0.1:3000</code>.</div>
+            </li>
+            <li>
+              <span class="step-num">4</span>
+              <div>Digite seu apelido, clique em <strong>Criar Sala</strong> e depois clique no botão <strong>Link de Convite</strong> no topo para copiar e enviar aos amigos.</div>
+            </li>
+          </ol>
+        </div>
+
+        <!-- LINUX -->
+        <div class="card">
+          <h3>Linux (Modo Host — x86_64)</h3>
+          <ol class="steps">
+            <li>
+              <span class="step-num">1</span>
+              <div>Baixe <strong>CineSync-Linux-x64.tar.gz</strong> na aba <strong>Releases</strong> do GitHub e extraia a pasta.</div>
+            </li>
+            <li>
+              <span class="step-num">2</span>
+              <div>Na pasta extraída, abra o terminal uma vez para dar permissão de execução:
+                <pre>chmod +x cinesync cloudflared iniciar_servidor.sh iniciar_com_link_publico.sh</pre>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">3</span>
+              <div>Inicie com <code>./iniciar_com_link_publico.sh</code> (amigos pela internet) ou <code>./iniciar_servidor.sh</code> (Wi-Fi local).</div>
+            </li>
+            <li>
+              <span class="step-num">4</span>
+              <div>O executável é <strong>estático (musl)</strong>: funciona em Ubuntu, Debian, Arch, Fedora, Mint e SteamOS sem instalar bibliotecas extras.</div>
+            </li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="grid-2" style="margin-top: 16px;">
+        <div class="card">
+          <h3>Para Convidados (Zero instalação)</h3>
+          <p>
+            Os convidados <strong>não baixam nada</strong>. Basta abrir o link de convite recebido (ex.: <code>https://....trycloudflare.com/?room=CINE-XXXX</code>) no Chrome, Edge ou Firefox, digitar um apelido e clicar em <strong>Entrar na Sala</strong>.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Escolhendo o filme e Modo Player</h3>
+          <p>
+            Como Host, escolha um arquivo direto do PC (<strong>Disco Local</strong> — ideal para <code>.mkv</code>/<code>.mp4</code> grandes, com detecção automática de legendas <code>.srt</code>), cole um link na aba <strong>YouTube / Drive / URL</strong>, ou use <strong>Arquivo Local (0 Banda)</strong> se todos tiverem o mesmo arquivo. Clique em <strong>Abrir Player ↗</strong> para assistir em uma aba limpa em tela cheia.
+          </p>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 16px;">
+        <h3>Precisa instalar o <code>cloudflared</code> no PC para criar o Link Público?</h3>
+        <p style="color:#d4d4d4; margin-top:4px;">
+          <strong>Não!</strong> Os pacotes prontos da aba <strong>Releases</strong> já trazem o <code>cloudflared</code> portátil dentro da pasta.
+          Mesmo se você baixar apenas o executável + script (<code>.bat</code> ou <code>.sh</code>), o próprio script <strong>verifica e baixa automaticamente</strong> o <code>cloudflared</code> oficial na primeira execução (sem pedir permissão de administrador e sem instalar nada no Windows/Linux).
+          O link HTTPS gerado (<code>trycloudflare.com</code>) é temporário e deixa de existir no instante em que você fecha a janela do servidor.
+        </p>
+      </div>
+    </section>
+
+    <!-- CHAMADA DE VOZ -->
+    <section id="chamada" class="block">
+      <h2>Sincronizando reações na chamada de áudio</h2>
+      <p class="sub">
+        Antes de começar o filme, use a aba <strong>Chamada</strong> no menu lateral para eliminar diferenças de atraso de fones Bluetooth, caixas de som ou TVs:
+      </p>
+      <div class="grid-3">
+        <div class="card">
+          <h3>1. Pulso Bip + Flash</h3>
+          <p>Dispara um bip de 1000 Hz e um flash branco no mesmo milissegundo em todos os PCs. Na call, todos dizem "JÁ!" juntos para ouvir na hora se alguém está atrasado.</p>
+        </div>
+        <div class="card">
+          <h3>2. Compensação Individual</h3>
+          <p>Quem usa fone Bluetooth pode ajustar o controle deslizante (ex.: <code>+150 ms</code>) para o vídeo adiantar localmente e o áudio chegar aos ouvidos junto com o resto do grupo.</p>
+        </div>
+        <div class="card">
+          <h3>3. Buffer Visível + 15s</h3>
+          <p>O painel <strong>Buffer</strong> no topo da barra lateral mostra quantos segundos ou minutos cada participante já tem carregado, garantindo que todos tenham pelo menos 15s antes do Play.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- OPEN SOURCE & NAO COMERCIAL -->
+    <section id="licenca" class="block">
+      <h2>Aviso de Open Source e Uso Não Comercial</h2>
+      <div class="notice">
+        <h3>Projeto gratuito, aberto à comunidade e estritamente não comercial</h3>
+        <p style="color:#cfcfcf; font-size:13.5px;">
+          O <strong>CineSync WASM</strong> é disponibilizado publicamente no GitHub como software de código aberto para fins pessoais, educacionais e colaborativos.
+        </p>
+        <ul>
+          <li><strong>Livre para uso pessoal e estudo:</strong> você pode baixar, usar com amigos, estudar o código, modificar e enviar melhorias (Pull Requests) livremente.</li>
+          <li><strong>Uso não comercial:</strong> não é permitido vender este aplicativo, oferecê-lo como serviço pago/SaaS, empacotá-lo em produtos comerciais ou utilizá-lo para fins lucrativos sem autorização prévia do autor (consulte o arquivo <code>LICENSE</code> no repositório).</li>
+          <li><strong>Sem distribuição de conteúdo protegido:</strong> o CineSync é apenas uma ferramenta técnica de sincronização local; ele não hospeda, busca nem distribui filmes ou mídia. Cada usuário é integralmente responsável pelos arquivos e links que decide reproduzir.</li>
+          <li><strong>Sem garantias:</strong> o software é fornecido "no estado em que se encontra", sem garantias expressas ou implícitas.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- CONTRIBUIR -->
+    <section id="contribuir" class="block" style="border-bottom:none;">
+      <h2>Quer contribuir com o projeto?</h2>
+      <p class="sub">
+        Sugestões, relatos de bugs e Pull Requests são bem-vindos no GitHub! O projeto é organizado em 3 crates Rust: <code>sync-core</code> (NTP/PLL/EBML), <code>sync-server</code> (Axum/WebSocket/Range Proxy) e <code>sync-wasm</code> (frontend WebAssembly).
+      </p>
+      <pre># Pré-requisitos: Rust + target wasm32-unknown-unknown + trunk
+rustup target add wasm32-unknown-unknown
+cargo install trunk
+
+# Rodar testes automatizados
+cargo test -p sync-core -p sync-server
+
+# Compilar pacote Windows (gera release_app/)
+.\Empacotar_Release.bat</pre>
+      <p class="sub" style="margin-top:12px; margin-bottom:0;">
+        Veja instruções completas no arquivo <code>CONTRIBUTING.md</code> e no <code>README.md</code> do repositório.
+      </p>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <span>CineSync WASM — Feito com Rust e WebAssembly</span>
+    <span>Open Source · Uso Pessoal e Não Comercial</span>
+  </footer>
+</body>
+</html>

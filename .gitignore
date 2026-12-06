@@ -1,0 +1,10 @@
+/target
+/pkg
+/static/wasm
+/tools
+/release_app
+/release_linux
+*.zip
+*.tar.gz
+*.log
+.DS_Store

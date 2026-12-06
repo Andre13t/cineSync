@@ -1,0 +1,98 @@
+name: Build & Release (Windows + Linux)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Testes Rust (sync-core + sync-server)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Instalar trunk
+        run: cargo install --locked trunk
+      - name: Compilar frontend WASM
+        working-directory: crates/sync-wasm
+        run: trunk build --release
+      - name: Rodar testes automatizados
+        run: cargo test -p sync-core -p sync-server
+
+  package-windows:
+    name: Empacotar Windows x64
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Instalar trunk
+        run: cargo install --locked trunk
+      - name: Baixar cloudflared portátil (Windows)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path tools | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "tools\cloudflared.exe" -UseBasicParsing
+      - name: Compilar e empacotar release_app
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\empacotar.ps1
+          Compress-Archive -Path release_app\* -DestinationPath CineSync-Windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CineSync-Windows-x64
+          path: CineSync-Windows-x64.zip
+
+  package-linux:
+    name: Empacotar Linux x64 (estático musl)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,x86_64-unknown-linux-musl
+      - name: Instalar trunk
+        run: cargo install --locked trunk
+      - name: Compilar WASM e binário Linux estático
+        run: |
+          (cd crates/sync-wasm && trunk build --release)
+          cargo build --release -p sync-server --target x86_64-unknown-linux-musl
+      - name: Montar pacote CineSync-Linux-x64.tar.gz
+        run: |
+          mkdir -p release_linux
+          cp target/x86_64-unknown-linux-musl/release/sync-server release_linux/cinesync
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o release_linux/cloudflared
+          cp scripts/linux/iniciar_servidor.sh release_linux/iniciar_servidor.sh
+          cp scripts/linux/iniciar_com_link_publico.sh release_linux/iniciar_com_link_publico.sh
+          chmod +x release_linux/cinesync release_linux/cloudflared release_linux/*.sh
+          tar -czf CineSync-Linux-x64.tar.gz -C release_linux .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CineSync-Linux-x64
+          path: CineSync-Linux-x64.tar.gz
+
+  publish-release:
+    name: Publicar GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package-windows, package-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: CineSync-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            CineSync-Windows-x64.zip
+            CineSync-Linux-x64.tar.gz

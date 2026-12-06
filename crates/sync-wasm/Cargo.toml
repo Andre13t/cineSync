@@ -1,0 +1,76 @@
+[package]
+name = "sync-wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sync-core = { path = "../sync-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlButtonElement",
+    "HtmlSelectElement",
+    "HtmlVideoElement",
+    "HtmlMediaElement",
+    "HtmlCanvasElement",
+    "HtmlTrackElement",
+    "CanvasRenderingContext2d",
+    "TimeRanges",
+    "File",
+    "FileList",
+    "Blob",
+    "FormData",
+    "Url",
+    "Location",
+    "History",
+    "Storage",
+    "Performance",
+    "Navigator",
+    "Clipboard",
+    "MediaDevices",
+    "MediaStream",
+    "MediaStreamTrack",
+    "MediaStreamConstraints",
+    "UrlSearchParams",
+    "WebSocket",
+    "MessageEvent",
+    "CloseEvent",
+    "ErrorEvent",
+    "Event",
+    "KeyboardEvent",
+    "MouseEvent",
+    "AudioContext",
+    "BaseAudioContext",
+    "AudioDestinationNode",
+    "AudioNode",
+    "AudioParam",
+    "OscillatorNode",
+    "OscillatorType",
+    "GainNode",
+    "AnalyserNode",
+    "MediaStreamAudioSourceNode",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Headers",
+    "DomTokenList",
+    "CssStyleDeclaration",
+    "Node",
+    "NodeList",
+    "TextTrack",
+    "TextTrackList",
+    "TextTrackMode",
+    "console",
+] }
