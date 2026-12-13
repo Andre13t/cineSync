@@ -1,3 +1,5 @@
+use crate::hls::{convert_ass_to_vtt, extract_embedded_subtitles, probe_media_file};
+use crate::network::find_ffmpeg_binary;
 use crate::state::{generate_secret_token, AppState, SubtitleEntry};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
@@ -9,8 +11,9 @@ use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Path as StdPath, PathBuf};
 use sync_core::{
-    compute_media_fingerprint, inspect_media_header, is_supported_media_extension, srt_to_webvtt,
-    MediaDescriptor, MediaSourceMode, PlaybackTimeline, ServerMessage, SubtitleTrackInfo,
+    compute_media_fingerprint, inspect_media_slices, is_supported_media_extension,
+    shift_webvtt_timestamps, srt_to_webvtt, MediaDescriptor, MediaSourceMode, PlaybackTimeline,
+    ServerMessage, SubtitleTrackInfo,
 };
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -38,14 +41,23 @@ pub struct BrowseResponse {
     pub entries: Vec<FsEntry>,
 }
 
+/// True only when the request originates directly from the Host's own computer
+/// (loopback IP AND NOT forwarded through a Cloudflare Tunnel / reverse proxy).
+pub(crate) fn is_true_local_request(addr: SocketAddr, headers: &HeaderMap) -> bool {
+    addr.ip().is_loopback()
+        && !headers.contains_key("cf-connecting-ip")
+        && !headers.contains_key("x-forwarded-for")
+}
+
 /// Host-only (strict loopback IP check) local disk browser so the host can pick multi-GB
 /// `.mkv`/`.mp4` files instantaneously with zero upload/copy.
 pub async fn browse_local_fs(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Query(query): Query<BrowseQuery>,
 ) -> Result<Json<BrowseResponse>, (StatusCode, String)> {
-    if !addr.ip().is_loopback() {
+    if !is_true_local_request(addr, &headers) {
         return Err((
             StatusCode::FORBIDDEN,
             "A navegação em disco só é permitida no computador do Host (localhost).".into(),
@@ -81,7 +93,10 @@ pub async fn browse_local_fs(
         };
         let is_dir = meta.is_dir();
         let lower = name.to_ascii_lowercase();
-        let is_subtitle = lower.ends_with(".srt") || lower.ends_with(".vtt");
+        let is_subtitle = lower.ends_with(".srt")
+            || lower.ends_with(".vtt")
+            || lower.ends_with(".ass")
+            || lower.ends_with(".ssa");
         let is_media = !is_dir && is_supported_media_extension(&name);
 
         if is_dir || is_media || is_subtitle {
@@ -145,7 +160,7 @@ pub async fn inspect_local_file(
             .map_err(|e| format!("Falha ao ler cabeçalho: {}", e))?;
     }
 
-    let tail_len = (file_size as usize).min(65_536);
+    let tail_len = (file_size as usize).min(262_144);
     let mut tail = vec![0u8; tail_len];
     if tail_len > 0 {
         file.seek(SeekFrom::Start(file_size.saturating_sub(tail_len as u64)))
@@ -157,7 +172,25 @@ pub async fn inspect_local_file(
     }
 
     let fingerprint = compute_media_fingerprint(file_size, &head, &tail);
-    let inspection = inspect_media_header(&file_name, &head);
+    let mut inspection = inspect_media_slices(&file_name, &head, &tail);
+
+    // Some MP4 recordings place a >256 KB `moov` atom up to ~2 MiB before EOF.
+    if inspection.video_codecs.is_empty()
+        && head.len() >= 12
+        && &head[4..8] == b"ftyp"
+        && file_size > 262_144
+    {
+        let deep_tail_len = (file_size as usize).min(2 * 1024 * 1024);
+        let mut deep_tail = vec![0u8; deep_tail_len];
+        if file
+            .seek(SeekFrom::Start(file_size.saturating_sub(deep_tail_len as u64)))
+            .await
+            .is_ok()
+            && file.read_exact(&mut deep_tail).await.is_ok()
+        {
+            inspection = inspect_media_slices(&file_name, &head, &deep_tail);
+        }
+    }
     Ok((file_name, file_size, fingerprint, inspection))
 }
 
@@ -186,25 +219,37 @@ async fn discover_sibling_subtitles(
         }
         let name = entry.file_name().to_string_lossy().to_string();
         let lower = name.to_ascii_lowercase();
-        if !(lower.ends_with(".srt") || lower.ends_with(".vtt")) {
+        if !(lower.ends_with(".srt")
+            || lower.ends_with(".vtt")
+            || lower.ends_with(".ass")
+            || lower.ends_with(".ssa"))
+        {
             continue;
         }
         if !lower.starts_with(&stem_lower) {
             continue;
         }
-        if let Ok(raw) = tokio::fs::read(&p).await {
+        let vtt_opt = if lower.ends_with(".ass") || lower.ends_with(".ssa") {
+            convert_ass_to_vtt(&p).await
+        } else if let Ok(raw) = tokio::fs::read(&p).await {
             let text = String::from_utf8_lossy(&raw).to_string();
-            let vtt = if lower.ends_with(".srt") {
+            Some(if lower.ends_with(".srt") {
                 srt_to_webvtt(&text)
             } else {
                 text
-            };
+            })
+        } else {
+            None
+        };
+        if let Some(vtt) = vtt_opt {
             let id = format!("sub_{}", generate_secret_token(6));
             let _ = room_id;
             subs.push(SubtitleEntry {
                 id,
                 label: name,
                 vtt_content: vtt,
+                language: None,
+                embedded: false,
             });
         }
     }
@@ -214,11 +259,12 @@ async fn discover_sibling_subtitles(
 /// Host attaches a local file directly from disk to the room.
 pub async fn load_room_local_path(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Path(room_id): Path<String>,
     Json(req): Json<LoadLocalPathRequest>,
 ) -> Result<Json<MediaDescriptor>, (StatusCode, String)> {
-    if !addr.ip().is_loopback() {
+    if !is_true_local_request(addr, &headers) {
         return Err((
             StatusCode::FORBIDDEN,
             "Carregar caminho local de disco só é permitido a partir do Host (localhost).".into(),
@@ -238,11 +284,38 @@ pub async fn load_room_local_path(
     }
 
     let path = PathBuf::from(req.file_path.trim().trim_matches('"'));
-    let (file_name, file_size, fingerprint, inspection) = inspect_local_file(&path)
+    let (file_name, file_size, fingerprint, mut inspection) = inspect_local_file(&path)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-    let sibling_subs = discover_sibling_subtitles(&path, &room_id).await;
+    let probed = probe_media_file(&path).await;
+    let mut duration_ms = None;
+    let mut audio_tracks = Vec::new();
+    let mut active_audio_track = 0usize;
+    let mut video_remux_safe = false;
+    let mut all_subs = discover_sibling_subtitles(&path, &room_id).await;
+
+    if let Some(p) = probed {
+        duration_ms = p.duration_ms;
+        if !p.video_codecs.is_empty() {
+            inspection.video_codecs = p.video_codecs;
+        }
+        if !p.audio_codecs.is_empty() {
+            inspection.audio_codecs = p.audio_codecs;
+        }
+        if p.needs_audio_transcode {
+            inspection.needs_audio_transcode = true;
+            inspection.firefox_native_likely = false;
+        }
+        video_remux_safe = p.video_remux_safe;
+        active_audio_track = p.default_audio_index;
+        audio_tracks = p.audio_tracks;
+        if !p.embedded_subtitles.is_empty() {
+            let embedded = extract_embedded_subtitles(&path, &p.embedded_subtitles).await;
+            all_subs.extend(embedded);
+        }
+    }
+
     let use_compat = req.use_ffmpeg_compat.unwrap_or(false) && state.ffmpeg_available;
     let mode = if use_compat {
         MediaSourceMode::HostFfmpegCompat
@@ -251,25 +324,42 @@ pub async fn load_room_local_path(
     };
 
     let room_key = room_id.trim().to_ascii_uppercase();
-    let stream_url = format!("/api/rooms/{}/stream?v={}", room_key, &fingerprint[..8]);
+    let fp8 = &fingerprint[..fingerprint.len().min(8)];
+    let stream_url = format!("/api/rooms/{}/stream?v={}", room_key, fp8);
     let compat_url = if state.ffmpeg_available {
         Some(format!(
-            "/api/rooms/{}/stream-compat?v={}",
-            room_key,
-            &fingerprint[..8]
+            "/api/rooms/{}/stream-compat?v={}&audio={}",
+            room_key, fp8, active_audio_track
+        ))
+    } else {
+        None
+    };
+    let hls_url = if state.ffmpeg_available {
+        Some(format!(
+            "/api/rooms/{}/hls/a{}/index.m3u8?v={}",
+            room_key, active_audio_track, fp8
         ))
     } else {
         None
     };
 
+    let hls_mgr = {
+        let r = room.read().await;
+        r.hls.clone()
+    };
+    hls_mgr.lock().await.reset().await;
+
     let mut r = room.write().await;
     r.subtitles.clear();
+    r.subtitle_offset_ms = 0.0;
     let mut sub_infos = Vec::new();
-    for s in sibling_subs {
+    for s in all_subs {
         sub_infos.push(SubtitleTrackInfo {
             id: s.id.clone(),
             label: s.label.clone(),
             url: format!("/api/rooms/{}/subtitles/{}.vtt", room_key, s.id),
+            language: s.language.clone(),
+            embedded: s.embedded,
         });
         r.subtitles.insert(s.id.clone(), s);
     }
@@ -282,10 +372,14 @@ pub async fn load_room_local_path(
         mode,
         stream_url: Some(stream_url),
         compat_stream_url: compat_url,
+        hls_url,
         external_id: None,
         source_url: None,
-        duration_ms: None,
+        duration_ms,
         inspection,
+        audio_tracks,
+        active_audio_track,
+        video_remux_safe,
         subtitles: sub_infos,
         ffmpeg_available: state.ffmpeg_available,
     };
@@ -293,19 +387,28 @@ pub async fn load_room_local_path(
     r.media_file_path = Some(path);
     r.remote_media = None;
     r.media = Some(descriptor.clone());
+    r.reset_all_user_ready();
+    let now_ms = state.server_now_ms();
     r.timeline = PlaybackTimeline {
         seq: r.timeline.seq + 1,
         is_playing: false,
         anchor_media_ms: 0.0,
-        anchor_server_ms: state.server_now_ms(),
+        anchor_server_ms: now_ms,
         playback_rate: 1.0,
         waiting_barrier: false,
     };
+    r.timeline_history.clear();
+    r.record_timeline_event();
 
     let tl = r.timeline.clone();
     r.broadcast(ServerMessage::MediaUpdated {
         media: Some(descriptor.clone()),
         timeline: tl,
+    });
+    let peers = r.peer_list();
+    r.broadcast(ServerMessage::PeersUpdated {
+        peers,
+        server_now_ms: now_ms,
     });
 
     Ok(Json(descriptor))
@@ -330,8 +433,11 @@ pub async fn upload_room_media(
 
     {
         let r = room.read().await;
-        if r.host_token != q.host_token {
-            return Err((StatusCode::UNAUTHORIZED, "Token de host inválido.".into()));
+        if !r.is_authorized_media_token(&q.host_token) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Apenas o Host ou o Fornecedor de Mídia autorizado pode enviar arquivos.".into(),
+            ));
         }
     }
 
@@ -362,16 +468,31 @@ pub async fn upload_room_media(
             .collect();
 
         let lower = safe_name.to_ascii_lowercase();
-        if lower.ends_with(".srt") || lower.ends_with(".vtt") {
+        if lower.ends_with(".srt")
+            || lower.ends_with(".vtt")
+            || lower.ends_with(".ass")
+            || lower.ends_with(".ssa")
+        {
             let data = field
                 .bytes()
                 .await
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            let text = String::from_utf8_lossy(&data).to_string();
-            let vtt = if lower.ends_with(".srt") {
-                srt_to_webvtt(&text)
+            let vtt = if lower.ends_with(".ass") || lower.ends_with(".ssa") {
+                let tmp_sub = room_upload_dir.join(&safe_name);
+                let _ = tokio::fs::write(&tmp_sub, &data).await;
+                let conv = convert_ass_to_vtt(&tmp_sub).await;
+                let _ = tokio::fs::remove_file(&tmp_sub).await;
+                conv.ok_or((
+                    StatusCode::BAD_REQUEST,
+                    "FFmpeg necessário para converter legendas .ass/.ssa.".into(),
+                ))?
             } else {
-                text
+                let text = String::from_utf8_lossy(&data).to_string();
+                if lower.ends_with(".srt") {
+                    srt_to_webvtt(&text)
+                } else {
+                    text
+                }
             };
             let sub_id = format!("sub_{}", generate_secret_token(6));
             let mut r = room.write().await;
@@ -381,12 +502,16 @@ pub async fn upload_room_media(
                     id: sub_id.clone(),
                     label: safe_name.clone(),
                     vtt_content: vtt,
+                    language: None,
+                    embedded: false,
                 },
             );
             let sub_info = SubtitleTrackInfo {
                 id: sub_id.clone(),
                 label: safe_name,
                 url: format!("/api/rooms/{}/subtitles/{}.vtt", room_key, sub_id),
+                language: None,
+                embedded: false,
             };
             if let Some(ref mut m) = r.media {
                 m.subtitles.push(sub_info);
@@ -423,20 +548,72 @@ pub async fn upload_room_media(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-        let (file_name, file_size, fingerprint, inspection) = inspect_local_file(&dest)
+        let (file_name, file_size, fingerprint, mut inspection) = inspect_local_file(&dest)
             .await
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-        let stream_url = format!("/api/rooms/{}/stream?v={}", room_key, &fingerprint[..8]);
+        let probed = probe_media_file(&dest).await;
+        let mut duration_ms = None;
+        let mut audio_tracks = Vec::new();
+        let mut active_audio_track = 0usize;
+        let mut video_remux_safe = false;
+        let mut extracted_subs = Vec::new();
+
+        if let Some(p) = probed {
+            duration_ms = p.duration_ms;
+            if !p.video_codecs.is_empty() {
+                inspection.video_codecs = p.video_codecs;
+            }
+            if !p.audio_codecs.is_empty() {
+                inspection.audio_codecs = p.audio_codecs;
+            }
+            video_remux_safe = p.video_remux_safe;
+            active_audio_track = p.default_audio_index;
+            audio_tracks = p.audio_tracks;
+            if !p.embedded_subtitles.is_empty() {
+                extracted_subs = extract_embedded_subtitles(&dest, &p.embedded_subtitles).await;
+            }
+        }
+
+        let fp8 = &fingerprint[..fingerprint.len().min(8)];
+        let stream_url = format!("/api/rooms/{}/stream?v={}", room_key, fp8);
         let compat_url = if state.ffmpeg_available {
             Some(format!(
-                "/api/rooms/{}/stream-compat?v={}",
-                room_key,
-                &fingerprint[..8]
+                "/api/rooms/{}/stream-compat?v={}&audio={}",
+                room_key, fp8, active_audio_track
             ))
         } else {
             None
         };
+        let hls_url = if state.ffmpeg_available {
+            Some(format!(
+                "/api/rooms/{}/hls/a{}/index.m3u8?v={}",
+                room_key, active_audio_track, fp8
+            ))
+        } else {
+            None
+        };
+
+        let hls_mgr = {
+            let r = room.read().await;
+            r.hls.clone()
+        };
+        hls_mgr.lock().await.reset().await;
+
+        let mut r = room.write().await;
+        r.subtitles.clear();
+        r.subtitle_offset_ms = 0.0;
+        let mut sub_infos = Vec::new();
+        for s in extracted_subs {
+            sub_infos.push(SubtitleTrackInfo {
+                id: s.id.clone(),
+                label: s.label.clone(),
+                url: format!("/api/rooms/{}/subtitles/{}.vtt", room_key, s.id),
+                language: s.language.clone(),
+                embedded: s.embedded,
+            });
+            r.subtitles.insert(s.id.clone(), s);
+        }
 
         let descriptor = MediaDescriptor {
             title: file_name.clone(),
@@ -446,30 +623,42 @@ pub async fn upload_room_media(
             mode: MediaSourceMode::HostStream,
             stream_url: Some(stream_url),
             compat_stream_url: compat_url,
+            hls_url,
             external_id: None,
             source_url: None,
-            duration_ms: None,
+            duration_ms,
             inspection,
-            subtitles: Vec::new(),
+            audio_tracks,
+            active_audio_track,
+            video_remux_safe,
+            subtitles: sub_infos,
             ffmpeg_available: state.ffmpeg_available,
         };
 
-        let mut r = room.write().await;
         r.media_file_path = Some(dest);
         r.remote_media = None;
         r.media = Some(descriptor.clone());
+        r.reset_all_user_ready();
+        let now_ms = state.server_now_ms();
         r.timeline = PlaybackTimeline {
             seq: r.timeline.seq + 1,
             is_playing: false,
             anchor_media_ms: 0.0,
-            anchor_server_ms: state.server_now_ms(),
+            anchor_server_ms: now_ms,
             playback_rate: 1.0,
             waiting_barrier: false,
         };
+        r.timeline_history.clear();
+        r.record_timeline_event();
         let tl = r.timeline.clone();
         r.broadcast(ServerMessage::MediaUpdated {
             media: Some(descriptor.clone()),
             timeline: tl,
+        });
+        let peers = r.peer_list();
+        r.broadcast(ServerMessage::PeersUpdated {
+            peers,
+            server_now_ms: now_ms,
         });
         return Ok(Json(descriptor));
     }
@@ -486,11 +675,12 @@ pub struct LocalSubtitleRequest {
 /// Host attaches a local `.srt`/`.vtt` subtitle from disk.
 pub async fn attach_local_subtitle(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Path(room_id): Path<String>,
     Json(req): Json<LocalSubtitleRequest>,
 ) -> Result<Json<SubtitleTrackInfo>, (StatusCode, String)> {
-    if !addr.ip().is_loopback() {
+    if !is_true_local_request(addr, &headers) {
         return Err((
             StatusCode::FORBIDDEN,
             "Carregar legenda local só é permitido no Host (localhost).".into(),
@@ -502,18 +692,26 @@ pub async fn attach_local_subtitle(
         .ok_or((StatusCode::NOT_FOUND, "Sala não encontrada.".into()))?;
 
     let path = PathBuf::from(req.file_path.trim().trim_matches('"'));
-    let raw = tokio::fs::read(&path)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Erro lendo legenda: {}", e)))?;
     let label = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "legenda.vtt".into());
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let vtt = if label.to_ascii_lowercase().ends_with(".srt") {
-        srt_to_webvtt(&text)
+    let lower = label.to_ascii_lowercase();
+    let vtt = if lower.ends_with(".ass") || lower.ends_with(".ssa") {
+        convert_ass_to_vtt(&path).await.ok_or((
+            StatusCode::BAD_REQUEST,
+            "FFmpeg necessário para converter legendas .ass/.ssa.".into(),
+        ))?
     } else {
-        text
+        let raw = tokio::fs::read(&path)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Erro lendo legenda: {}", e)))?;
+        let text = String::from_utf8_lossy(&raw).to_string();
+        if lower.ends_with(".srt") {
+            srt_to_webvtt(&text)
+        } else {
+            text
+        }
     };
 
     let room_key = room_id.trim().to_ascii_uppercase();
@@ -522,6 +720,8 @@ pub async fn attach_local_subtitle(
         id: sub_id.clone(),
         label: label.clone(),
         url: format!("/api/rooms/{}/subtitles/{}.vtt", room_key, sub_id),
+        language: None,
+        embedded: false,
     };
 
     let mut r = room.write().await;
@@ -534,6 +734,8 @@ pub async fn attach_local_subtitle(
             id: sub_id,
             label,
             vtt_content: vtt,
+            language: None,
+            embedded: false,
         },
     );
     if let Some(ref mut m) = r.media {
@@ -548,10 +750,17 @@ pub async fn attach_local_subtitle(
     Ok(Json(info))
 }
 
-/// Serve a WebVTT subtitle track for the room.
+#[derive(Debug, Deserialize, Default)]
+pub struct SubtitleQuery {
+    pub offset_ms: Option<f64>,
+}
+
+/// Serve a WebVTT subtitle track for the room, applying either explicit `?offset_ms=`
+/// or the room's active Host-synchronized `subtitle_offset_ms`.
 pub async fn serve_subtitle_vtt(
     State(state): State<AppState>,
     Path((room_id, sub_file)): Path<(String, String)>,
+    Query(q): Query<SubtitleQuery>,
 ) -> Response {
     let Some(room) = state.get_room(&room_id).await else {
         return (StatusCode::NOT_FOUND, "Sala não encontrada").into_response();
@@ -561,6 +770,8 @@ pub async fn serve_subtitle_vtt(
     let Some(entry) = r.subtitles.get(sub_id) else {
         return (StatusCode::NOT_FOUND, "Legenda não encontrada").into_response();
     };
+    let offset = q.offset_ms.unwrap_or(r.subtitle_offset_ms);
+    let body = shift_webvtt_timestamps(&entry.vtt_content, offset);
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -570,15 +781,15 @@ pub async fn serve_subtitle_vtt(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache"),
     );
-    (StatusCode::OK, headers, entry.vtt_content.clone()).into_response()
+    (StatusCode::OK, headers, body).into_response()
 }
 
-/// Maximum bytes served per open-ended `Range: bytes=start-` request (2 MiB).
+/// Maximum bytes served per open-ended `Range: bytes=start-` request (4 MiB).
 /// Capping open-ended responses prevents `<video>` from flooding the Host's uplink
-/// or Cloudflare Tunnel with tens of megabytes of queued data (bufferbloat), keeping
-/// WebSocket Pause/Play/ClockPing control messages sub-50ms responsive!
-const OPEN_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_EXPLICIT_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+/// or Cloudflare Tunnel with tens of megabytes of queued data (bufferbloat), while giving
+/// high-bitrate `.mkv`/`.mp4` files plenty of initial data to decode & buffer cleanly.
+const OPEN_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_EXPLICIT_RANGE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Parse an HTTP `Range: bytes=start-end` header according to RFC 7233,
 /// with smart chunk capping so video streaming never starves WebSocket sync control.
@@ -620,18 +831,25 @@ pub(crate) fn parse_byte_range(range_header: &str, file_size: u64) -> Option<(u6
     Some((start, end))
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct StreamQuery {
+    pub download: Option<u8>,
+}
+
 /// Stream the room's active media file with full RFC 7233 HTTP Range (`206 Partial Content`)
 /// support for instant seeking across huge `.mkv`/`.mp4`/`.mpk` files.
+/// Pass `?download=1` to download the full file once (`Content-Disposition: attachment`).
 pub async fn stream_room_media(
     State(state): State<AppState>,
     Path(room_id): Path<String>,
+    Query(q): Query<StreamQuery>,
     req_headers: HeaderMap,
 ) -> Response {
     let Some(room) = state.get_room(&room_id).await else {
         return (StatusCode::NOT_FOUND, "Sala não encontrada").into_response();
     };
 
-    let (file_path, mime_type) = {
+    let (file_path, mime_type, download_name) = {
         let r = room.read().await;
         let Some(p) = r.media_file_path.clone() else {
             return (StatusCode::NOT_FOUND, "Nenhuma mídia carregada pelo host").into_response();
@@ -641,7 +859,12 @@ pub async fn stream_room_media(
             .as_ref()
             .map(|m| m.inspection.mime_type.clone())
             .unwrap_or_else(|| "application/octet-stream".into());
-        (p, mime)
+        let fname = r
+            .media
+            .as_ref()
+            .map(|m| m.file_name.clone())
+            .unwrap_or_else(|| "filme.mp4".into());
+        (p, mime, fname)
     };
 
     let mut file = match File::open(&file_path).await {
@@ -655,9 +878,11 @@ pub async fn stream_room_media(
     };
     let file_size = meta.len();
 
-    let range_hdr = req_headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok());
+    let range_hdr = if q.download == Some(1) {
+        None
+    } else {
+        req_headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+    };
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -670,6 +895,19 @@ pub async fn stream_room_media(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=3600"),
     );
+    if q.download == Some(1) {
+        let safe_dl: String = download_name
+            .chars()
+            .filter(|c| c.is_ascii() && *c != '"' && *c != '\\' && *c != '\r' && *c != '\n')
+            .collect();
+        let cd = format!(
+            "attachment; filename=\"{}\"",
+            if safe_dl.is_empty() { "filme.mp4" } else { &safe_dl }
+        );
+        if let Ok(hv) = HeaderValue::from_str(&cd) {
+            headers.insert(header::CONTENT_DISPOSITION, hv);
+        }
+    }
 
     if let Some(range_str) = range_hdr {
         let Some((start, end)) = parse_byte_range(range_str, file_size) else {
@@ -710,36 +948,42 @@ pub async fn stream_room_media(
 #[derive(Debug, Deserialize)]
 pub struct CompatStreamQuery {
     pub start: Option<f64>,
+    pub audio: Option<usize>,
 }
 
-/// Optional live FFmpeg compatibility remux (copies video + transcodes audio to AAC fragmented MP4)
+/// Optional live FFmpeg compatibility remux (copies video + transcodes chosen audio track to AAC fragmented MP4)
 /// for `.mkv` files with AC-3/DTS audio or Firefox playback.
 pub async fn stream_room_media_compat(
     State(state): State<AppState>,
     Path(room_id): Path<String>,
     Query(q): Query<CompatStreamQuery>,
 ) -> Response {
-    if !state.ffmpeg_available {
+    let Some(ffmpeg_bin) = find_ffmpeg_binary() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "FFmpeg não encontrado no PATH do Host.",
+            "FFmpeg não encontrado no computador do Host.",
         )
             .into_response();
-    }
+    };
 
     let Some(room) = state.get_room(&room_id).await else {
         return (StatusCode::NOT_FOUND, "Sala não encontrada").into_response();
     };
 
-    let file_path = {
+    let (file_path, active_audio) = {
         let r = room.read().await;
         match r.media_file_path.clone() {
-            Some(p) => p,
+            Some(p) => {
+                let a_idx = q
+                    .audio
+                    .unwrap_or_else(|| r.media.as_ref().map(|m| m.active_audio_track).unwrap_or(0));
+                (p, a_idx)
+            }
             None => return (StatusCode::NOT_FOUND, "Nenhuma mídia carregada").into_response(),
         }
     };
 
-    let mut cmd = tokio::process::Command::new("ffmpeg");
+    let mut cmd = tokio::process::Command::new(ffmpeg_bin);
     cmd.arg("-hide_banner")
         .arg("-loglevel")
         .arg("error");
@@ -750,6 +994,10 @@ pub async fn stream_room_media_compat(
     }
     cmd.arg("-i")
         .arg(&file_path)
+        .arg("-map")
+        .arg("0:v:0")
+        .arg("-map")
+        .arg(format!("0:a:{}?", active_audio))
         .arg("-c:v")
         .arg("copy")
         .arg("-c:a")

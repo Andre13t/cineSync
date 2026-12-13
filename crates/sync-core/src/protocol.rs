@@ -1,5 +1,41 @@
 use serde::{Deserialize, Serialize};
 
+/// Operating mode of a CineSync room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomMode {
+    /// Friends in voice call (Discord/WhatsApp) — instant synchronized playback with pre-buffer barrier.
+    #[default]
+    VoiceCall,
+    /// Twitch / YouTube Live watch-along — viewers run on a delayed timeline matching live stream latency
+    /// so every viewer reacts together with the streamer.
+    Streamer,
+}
+
+/// Immutable timeline transition event recorded by the server so Streamer-mode viewers
+/// can accurately replay Play/Pause/Seek/Rate changes after their live stream delay (e.g. 60s later!).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimelineEvent {
+    pub seq: u64,
+    pub server_ms: f64,
+    pub is_playing: bool,
+    pub anchor_media_ms: f64,
+    pub playback_rate: f64,
+}
+
+/// Synchronized live-stream cue triggered by the Streamer (Host says "JÁ!" or "BOTÃO!" on stream).
+/// Viewers click when they hear it on the live stream; the server computes the median group delay
+/// so ALL viewers stay synchronized with each other and with the streamer's live reaction.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LiveMarkerState {
+    pub marker_id: u64,
+    pub triggered_server_ms: f64,
+    pub sample_count: usize,
+    /// Shared room-wide live delay (ms) computed as the median across viewers who clicked.
+    #[serde(default)]
+    pub consensus_delay_ms: Option<f64>,
+}
+
 /// Role of a participant inside a room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,12 +88,36 @@ pub struct MediaInspection {
     pub notes: Vec<String>,
 }
 
+/// Audio stream track discovered in a media file (e.g., Português, Inglês, Japonês).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AudioTrackInfo {
+    /// 0-based audio track index (maps to `0:a:<index>` in FFmpeg).
+    pub index: usize,
+    /// Human-readable display label (e.g., "Português — Dublado (AAC 2.0)").
+    pub label: String,
+    /// ISO 639 language tag if present (e.g., "por", "eng", "jpn").
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Codec identifier (e.g., "aac", "ac3", "opus").
+    #[serde(default)]
+    pub codec: String,
+    /// Audio channel count (e.g., 2, 6).
+    #[serde(default)]
+    pub channels: u32,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
 /// Subtitle track attached to the room.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubtitleTrackInfo {
     pub id: String,
     pub label: String,
     pub url: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub embedded: bool,
 }
 
 /// Active media descriptor shared with everyone in the room.
@@ -70,6 +130,10 @@ pub struct MediaDescriptor {
     pub mode: MediaSourceMode,
     pub stream_url: Option<String>,
     pub compat_stream_url: Option<String>,
+    /// Universal HLS playlist URL (`/api/rooms/{id}/hls/a{idx}/index.m3u8`) for Firefox,
+    /// Safari/iOS, Smart TVs, and Host-selected multi-audio tracks.
+    #[serde(default)]
+    pub hls_url: Option<String>,
     /// External provider identifier (e.g. 11-char YouTube video ID or Google Drive file ID).
     #[serde(default)]
     pub external_id: Option<String>,
@@ -78,6 +142,12 @@ pub struct MediaDescriptor {
     pub source_url: Option<String>,
     pub duration_ms: Option<f64>,
     pub inspection: MediaInspection,
+    #[serde(default)]
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    #[serde(default)]
+    pub active_audio_track: usize,
+    #[serde(default)]
+    pub video_remux_safe: bool,
     pub subtitles: Vec<SubtitleTrackInfo>,
     pub ffmpeg_available: bool,
 }
@@ -149,6 +219,12 @@ pub struct PeerTelemetry {
     pub status: SyncStatus,
     pub local_file_matched: Option<bool>,
     pub ready_seq: u64,
+    /// True when the Host delegated this participant to stream/upload media for the room.
+    #[serde(default)]
+    pub is_media_provider: bool,
+    /// True when this participant clicked the "Pronto" (Ready Check) button in the Buffer panel.
+    #[serde(default)]
+    pub user_ready: bool,
 }
 
 /// Room permissions and playback policies.
@@ -270,6 +346,26 @@ pub struct RoomSnapshot {
     pub acoustic_reports: Vec<AcousticPulseReport>,
     pub stress_report: Option<StressTestReport>,
     pub chat: Vec<ChatMessage>,
+    /// Room-wide subtitle timing adjustment in milliseconds controlled by the Host.
+    #[serde(default)]
+    pub subtitle_offset_ms: f64,
+    /// Operating mode (`voice_call` or `streamer`).
+    #[serde(default)]
+    pub room_mode: RoomMode,
+    /// Optional Twitch or YouTube Live stream URL configured by the Streamer.
+    #[serde(default)]
+    pub streamer_live_url: Option<String>,
+    /// Optional participant delegated by the Host to supply/stream media for the room.
+    #[serde(default)]
+    pub media_provider_peer_id: Option<String>,
+    #[serde(default)]
+    pub media_provider_name: Option<String>,
+    /// Active live-delay calibration marker in Streamer mode.
+    #[serde(default)]
+    pub live_marker: Option<LiveMarkerState>,
+    /// Recent timeline transition history for exact delayed playback in Streamer mode.
+    #[serde(default)]
+    pub timeline_history: Vec<TimelineEvent>,
 }
 
 /// Messages sent from WASM client -> Rust server over WebSocket.
@@ -386,6 +482,33 @@ pub enum ClientMessage {
     },
     /// Switch to built-in calibration pattern mode.
     SetCalibrationMedia,
+    /// Host selects which audio track/language the room hears (0-based audio stream index).
+    SelectAudioTrack {
+        audio_track_index: usize,
+    },
+    /// Host synchronizes subtitle timing offset (in ms) for everyone using subtitles.
+    SetSubtitleOffset {
+        offset_ms: f64,
+    },
+    /// Streamer (Host) triggers a live sync marker (says "JÁ!" or "BOTÃO!" on stream).
+    TriggerLiveMarker,
+    /// Viewer clicked the sync button upon hearing the Streamer on the live stream.
+    ReportLiveDelay {
+        marker_id: u64,
+        delay_ms: f64,
+    },
+    /// Host manually sets or adjusts the shared group live delay (ms) in Streamer mode.
+    SetManualGroupDelay {
+        delay_ms: f64,
+    },
+    /// Host delegates or revokes a connected participant as Media Provider (can upload/link media).
+    SetMediaProvider {
+        target_peer_id: Option<String>,
+    },
+    /// Participant toggles their manual "Estou Pronto" status next to download progress.
+    SetUserReady {
+        ready: bool,
+    },
 }
 
 /// Messages sent from Rust server -> WASM client over WebSocket.
@@ -456,5 +579,26 @@ pub enum ServerMessage {
     /// Chat message broadcast.
     ChatBroadcast {
         message: ChatMessage,
+    },
+    /// Active audio track changed by the Host (peers switch seamlessly at barrier anchor).
+    AudioTrackUpdated {
+        media: MediaDescriptor,
+        timeline: PlaybackTimeline,
+    },
+    /// Host adjusted global subtitle synchronization offset (in ms).
+    SubtitleOffsetUpdated {
+        offset_ms: f64,
+    },
+    /// Live-delay marker triggered or group consensus median updated in Streamer mode.
+    LiveMarkerUpdated {
+        marker: Option<LiveMarkerState>,
+    },
+    /// Host delegated or revoked a Media Provider (Co-Host).
+    /// `provider_token` is only populated in the private message delivered to the delegated peer.
+    MediaProviderUpdated {
+        peer_id: Option<String>,
+        peer_name: Option<String>,
+        #[serde(default)]
+        provider_token: Option<String>,
     },
 }

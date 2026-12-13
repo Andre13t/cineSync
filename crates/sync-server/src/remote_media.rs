@@ -41,8 +41,11 @@ pub async fn load_room_remote_link(
 
     {
         let r = room.read().await;
-        if r.host_token != req.host_token {
-            return Err((StatusCode::UNAUTHORIZED, "Token de host inválido.".into()));
+        if !r.is_authorized_media_token(&req.host_token) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Apenas o Host ou o Fornecedor de Mídia autorizado pode carregar links.".into(),
+            ));
         }
     }
 
@@ -67,6 +70,7 @@ pub async fn load_room_remote_link(
                 mode: MediaSourceMode::YouTube,
                 stream_url: None,
                 compat_stream_url: None,
+                hls_url: None,
                 external_id: Some(video_id),
                 source_url: Some(watch_url),
                 duration_ms: None,
@@ -83,6 +87,9 @@ pub async fn load_room_remote_link(
                         "Cada navegador baixa direto do YouTube (0 banda de upload do Host). Sincronizado pelo relógio NTP + barreira de início.".into(),
                     ],
                 },
+                audio_tracks: Vec::new(),
+                active_audio_track: 0,
+                video_remux_safe: false,
                 subtitles: Vec::new(),
                 ffmpeg_available: state.ffmpeg_available,
             };
@@ -92,18 +99,27 @@ pub async fn load_room_remote_link(
             r.remote_media = None;
             r.subtitles.clear();
             r.media = Some(descriptor.clone());
+            r.reset_all_user_ready();
+            let now_ms = state.server_now_ms();
             r.timeline = PlaybackTimeline {
                 seq: r.timeline.seq + 1,
                 is_playing: false,
                 anchor_media_ms: start_secs.unwrap_or(0) as f64 * 1000.0,
-                anchor_server_ms: state.server_now_ms(),
+                anchor_server_ms: now_ms,
                 playback_rate: 1.0,
                 waiting_barrier: false,
             };
+            r.timeline_history.clear();
+            r.record_timeline_event();
             let tl = r.timeline.clone();
             r.broadcast(ServerMessage::MediaUpdated {
                 media: Some(descriptor.clone()),
                 timeline: tl,
+            });
+            let peers = r.peer_list();
+            r.broadcast(ServerMessage::PeersUpdated {
+                peers,
+                server_now_ms: now_ms,
             });
             Ok(Json(descriptor))
         }
@@ -134,10 +150,14 @@ pub async fn load_room_remote_link(
                 mode: MediaSourceMode::RemoteProxy,
                 stream_url: Some(stream_url),
                 compat_stream_url: None,
+                hls_url: None,
                 external_id: Some(file_id),
                 source_url: Some(share_url),
                 duration_ms: None,
                 inspection,
+                audio_tracks: Vec::new(),
+                active_audio_track: 0,
+                video_remux_safe: false,
                 subtitles: Vec::new(),
                 ffmpeg_available: state.ffmpeg_available,
             };
@@ -147,18 +167,27 @@ pub async fn load_room_remote_link(
             r.remote_media = Some(final_proxy);
             r.subtitles.clear();
             r.media = Some(descriptor.clone());
+            r.reset_all_user_ready();
+            let now_ms = state.server_now_ms();
             r.timeline = PlaybackTimeline {
                 seq: r.timeline.seq + 1,
                 is_playing: false,
                 anchor_media_ms: 0.0,
-                anchor_server_ms: state.server_now_ms(),
+                anchor_server_ms: now_ms,
                 playback_rate: 1.0,
                 waiting_barrier: false,
             };
+            r.timeline_history.clear();
+            r.record_timeline_event();
             let tl = r.timeline.clone();
             r.broadcast(ServerMessage::MediaUpdated {
                 media: Some(descriptor.clone()),
                 timeline: tl,
+            });
+            let peers = r.peer_list();
+            r.broadcast(ServerMessage::PeersUpdated {
+                peers,
+                server_now_ms: now_ms,
             });
             Ok(Json(descriptor))
         }
@@ -188,10 +217,14 @@ pub async fn load_room_remote_link(
                 mode: MediaSourceMode::RemoteProxy,
                 stream_url: Some(stream_url),
                 compat_stream_url: None,
+                hls_url: None,
                 external_id: None,
                 source_url: Some(url),
                 duration_ms: None,
                 inspection,
+                audio_tracks: Vec::new(),
+                active_audio_track: 0,
+                video_remux_safe: false,
                 subtitles: Vec::new(),
                 ffmpeg_available: state.ffmpeg_available,
             };
@@ -201,18 +234,27 @@ pub async fn load_room_remote_link(
             r.remote_media = Some(final_proxy);
             r.subtitles.clear();
             r.media = Some(descriptor.clone());
+            r.reset_all_user_ready();
+            let now_ms = state.server_now_ms();
             r.timeline = PlaybackTimeline {
                 seq: r.timeline.seq + 1,
                 is_playing: false,
                 anchor_media_ms: 0.0,
-                anchor_server_ms: state.server_now_ms(),
+                anchor_server_ms: now_ms,
                 playback_rate: 1.0,
                 waiting_barrier: false,
             };
+            r.timeline_history.clear();
+            r.record_timeline_event();
             let tl = r.timeline.clone();
             r.broadcast(ServerMessage::MediaUpdated {
                 media: Some(descriptor.clone()),
                 timeline: tl,
+            });
+            let peers = r.peer_list();
+            r.broadcast(ServerMessage::PeersUpdated {
+                peers,
+                server_now_ms: now_ms,
             });
             Ok(Json(descriptor))
         }
@@ -497,35 +539,47 @@ fn extract_total_size_from_headers(headers: &reqwest::header::HeaderMap) -> Opti
 pub async fn stream_room_remote_media(
     State(state): State<AppState>,
     Path(room_id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<crate::media_stream::StreamQuery>,
     req_headers: HeaderMap,
 ) -> Response {
     let Some(room) = state.get_room(&room_id).await else {
         return (StatusCode::NOT_FOUND, "Sala não encontrada").into_response();
     };
 
-    let source = {
+    let (source, download_name) = {
         let r = room.read().await;
+        let fname = r
+            .media
+            .as_ref()
+            .map(|m| m.file_name.clone())
+            .unwrap_or_else(|| "filme.mp4".into());
         match r.remote_media.clone() {
-            Some(s) => s,
+            Some(s) => (s, fname),
             None => {
                 return (StatusCode::NOT_FOUND, "Nenhuma mídia remota carregada").into_response()
             }
         }
     };
 
-    let client_range = req_headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok());
+    let client_range = if q.download == Some(1) {
+        None
+    } else {
+        req_headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+    };
 
-    // Cap upstream Range to 2 MiB (same anti-bufferbloat discipline as local disk streaming!)
-    let upstream_range = match (client_range, source.total_size) {
-        (Some(r), Some(total)) => parse_byte_range(r, total)
-            .map(|(s, e)| format!("bytes={}-{}", s, e)),
-        (Some(r), None) => Some(r.to_string()),
-        (None, Some(total)) if total > 2 * 1024 * 1024 => {
-            Some(format!("bytes=0-{}", (2 * 1024 * 1024 - 1).min(total - 1)))
+    // Cap upstream Range to 4 MiB for streaming; allow full stream for explicit ?download=1
+    let upstream_range = if q.download == Some(1) {
+        None
+    } else {
+        match (client_range, source.total_size) {
+            (Some(r), Some(total)) => parse_byte_range(r, total)
+                .map(|(s, e)| format!("bytes={}-{}", s, e)),
+            (Some(r), None) => Some(r.to_string()),
+            (None, Some(total)) if total > 4 * 1024 * 1024 => {
+                Some(format!("bytes=0-{}", (4 * 1024 * 1024 - 1).min(total - 1)))
+            }
+            (None, _) => None,
         }
-        (None, _) => None,
     };
 
     let mut req_builder = source.client.get(&source.download_url);
@@ -556,6 +610,19 @@ pub async fn stream_room_remote_media(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=3600"),
     );
+    if q.download == Some(1) {
+        let safe_dl: String = download_name
+            .chars()
+            .filter(|c| c.is_ascii() && *c != '"' && *c != '\\' && *c != '\r' && *c != '\n')
+            .collect();
+        let cd = format!(
+            "attachment; filename=\"{}\"",
+            if safe_dl.is_empty() { "filme.mp4" } else { &safe_dl }
+        );
+        if let Ok(hv) = HeaderValue::from_str(&cd) {
+            headers.insert(header::CONTENT_DISPOSITION, hv);
+        }
+    }
 
     if let Some(cr) = upstream.headers().get(reqwest::header::CONTENT_RANGE) {
         if let Ok(val) = HeaderValue::from_bytes(cr.as_bytes()) {

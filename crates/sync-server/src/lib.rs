@@ -1,3 +1,4 @@
+pub mod hls;
 pub mod media_stream;
 pub mod network;
 pub mod remote_media;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use state::AppState;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use sync_core::RoomMode;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -41,6 +43,9 @@ pub struct StartTunnelRequest {
 pub struct CreateRoomRequest {
     pub room_name: Option<String>,
     pub password: Option<String>,
+    #[serde(default)]
+    pub mode: RoomMode,
+    pub streamer_live_url: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,6 +53,8 @@ pub struct CreateRoomResponse {
     pub room_id: String,
     pub host_token: String,
     pub room_name: String,
+    #[serde(default)]
+    pub mode: RoomMode,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,10 +64,13 @@ pub struct RoomInfoResponse {
     pub peer_count: usize,
     pub has_password: bool,
     pub media_title: Option<String>,
+    #[serde(default)]
+    pub room_mode: RoomMode,
 }
 
 async fn get_server_info(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Json<ServerInfoResponse> {
     let lan_urls = state
@@ -79,16 +89,17 @@ async fn get_server_info(
         public_url,
         default_media_dir: state.default_media_dir.to_string_lossy().to_string(),
         ffmpeg_available: state.ffmpeg_available,
-        is_local_request: addr.ip().is_loopback(),
+        is_local_request: media_stream::is_true_local_request(addr, &headers),
         tunnel_status,
     })
 }
 
 async fn get_tunnel_status(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<Json<tunnel::TunnelStatus>, (StatusCode, String)> {
-    if !addr.ip().is_loopback() {
+    if !media_stream::is_true_local_request(addr, &headers) {
         return Err((
             StatusCode::FORBIDDEN,
             "Controle de túnel público só é permitido no computador do Host (localhost).".into(),
@@ -99,10 +110,11 @@ async fn get_tunnel_status(
 
 async fn start_tunnel(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<AppState>,
     req: Option<Json<StartTunnelRequest>>,
 ) -> Result<Json<tunnel::TunnelStatus>, (StatusCode, String)> {
-    if !addr.ip().is_loopback() {
+    if !media_stream::is_true_local_request(addr, &headers) {
         return Err((
             StatusCode::FORBIDDEN,
             "Abrir túnel público só é permitido a partir do computador do Host (localhost).".into(),
@@ -119,9 +131,10 @@ async fn start_tunnel(
 
 async fn stop_tunnel(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<Json<tunnel::TunnelStatus>, (StatusCode, String)> {
-    if !addr.ip().is_loopback() {
+    if !media_stream::is_true_local_request(addr, &headers) {
         return Err((
             StatusCode::FORBIDDEN,
             "Parar túnel público só é permitido no Host (localhost).".into(),
@@ -136,13 +149,39 @@ async fn create_room(
     Json(req): Json<CreateRoomRequest>,
 ) -> Json<CreateRoomResponse> {
     let (room_id, host_token, room_name) = state
-        .create_room(req.room_name.unwrap_or_default(), req.password)
+        .create_room(
+            req.room_name.unwrap_or_default(),
+            req.password,
+            req.mode,
+            req.streamer_live_url,
+        )
         .await;
     Json(CreateRoomResponse {
         room_id,
         host_token,
         room_name,
+        mode: req.mode,
     })
+}
+
+async fn list_rooms(State(state): State<AppState>) -> Json<Vec<RoomInfoResponse>> {
+    let rooms_map = state.rooms.read().await;
+    let room_arcs: Vec<_> = rooms_map.values().cloned().collect();
+    drop(rooms_map);
+
+    let mut out = Vec::new();
+    for arc in room_arcs {
+        let r = arc.read().await;
+        out.push(RoomInfoResponse {
+            room_id: r.id.clone(),
+            room_name: r.name.clone(),
+            peer_count: r.peers.len(),
+            has_password: r.password.is_some(),
+            media_title: r.media.as_ref().map(|m| m.title.clone()),
+            room_mode: r.mode,
+        });
+    }
+    Json(out)
 }
 
 async fn get_room_info(
@@ -160,6 +199,7 @@ async fn get_room_info(
         peer_count: r.peers.len(),
         has_password: r.password.is_some(),
         media_title: r.media.as_ref().map(|m| m.title.clone()),
+        room_mode: r.mode,
     }))
 }
 
@@ -199,7 +239,7 @@ pub fn build_router(state: AppState, dist_dir: Option<PathBuf>) -> Router {
         .route("/api/tunnel/status", get(get_tunnel_status))
         .route("/api/tunnel/start", post(start_tunnel))
         .route("/api/tunnel/stop", post(stop_tunnel))
-        .route("/api/rooms", post(create_room))
+        .route("/api/rooms", get(list_rooms).post(create_room))
         .route("/api/rooms/{room_id}", get(get_room_info))
         .route("/api/fs/browse", get(media_stream::browse_local_fs))
         .route(
@@ -235,12 +275,17 @@ pub fn build_router(state: AppState, dist_dir: Option<PathBuf>) -> Router {
             "/api/rooms/{room_id}/stream-compat",
             get(media_stream::stream_room_media_compat),
         )
+        .route(
+            "/api/rooms/{room_id}/hls/{audio_seg}/{file_name}",
+            get(hls::serve_room_hls),
+        )
         .route("/ws", get(ws::ws_handler));
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers(Any);
 
     let router = api.layer(cors).with_state(state);
 

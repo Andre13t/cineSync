@@ -7,9 +7,10 @@ use rand::Rng;
 use std::sync::Arc;
 use std::time::Duration;
 use sync_core::{
-    AcousticPulseReport, ChatMessage, ClientMessage, MediaDescriptor, MediaInspection,
-    MediaSourceMode, PeerRole, PlaybackTimeline, ReactionSubmission, ReactionTestState,
-    ServerMessage, StressTestReport, SyncPulseState, SyncStatus,
+    compute_median_delay_ms, AcousticPulseReport, ChatMessage, ClientMessage, LiveMarkerState,
+    MediaDescriptor, MediaInspection, MediaSourceMode, PeerRole, PlaybackTimeline,
+    ReactionSubmission, ReactionTestState, RoomMode, ServerMessage, StressTestReport,
+    SyncPulseState, SyncStatus,
 };
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, warn};
@@ -175,6 +176,14 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 async fn leave_room(room_arc: &Arc<RwLock<Room>>, peer_id: &str, now_ms: f64) {
     let mut room = room_arc.write().await;
     room.peers.remove(peer_id);
+    if room.media_provider_peer_id.as_deref() == Some(peer_id) {
+        room.media_provider_peer_id = None;
+        room.broadcast(ServerMessage::MediaProviderUpdated {
+            peer_id: None,
+            peer_name: None,
+            provider_token: None,
+        });
+    }
     let peers = room.peer_list();
     room.broadcast(ServerMessage::PeersUpdated {
         peers,
@@ -227,6 +236,7 @@ async fn handle_room_message(
             room.timeline.waiting_barrier = false;
             room.timeline.anchor_media_ms = media_ms.max(0.0);
             room.timeline.anchor_server_ms = now;
+            room.record_timeline_event();
             let tl = room.timeline.clone();
             room.broadcast(ServerMessage::TimelineUpdate {
                 timeline: tl,
@@ -257,6 +267,7 @@ async fn handle_room_message(
                 room.timeline.waiting_barrier = false;
                 room.timeline.anchor_media_ms = pos;
                 room.timeline.anchor_server_ms = now;
+                room.record_timeline_event();
                 let tl = room.timeline.clone();
                 room.broadcast(ServerMessage::TimelineUpdate {
                     timeline: tl,
@@ -278,6 +289,7 @@ async fn handle_room_message(
             room.timeline.anchor_media_ms = current_pos;
             room.timeline.anchor_server_ms = now;
             room.timeline.playback_rate = clamped;
+            room.record_timeline_event();
             let tl = room.timeline.clone();
             room.broadcast(ServerMessage::TimelineUpdate {
                 timeline: tl,
@@ -327,7 +339,8 @@ async fn handle_room_message(
             if let Some(p) = room.peers.get_mut(peer_id) {
                 p.telemetry.status = SyncStatus::Buffering;
             }
-            if room.settings.auto_pause_on_buffer
+            if room.mode != RoomMode::Streamer
+                && room.settings.auto_pause_on_buffer
                 && room.timeline.is_playing
                 && !room.timeline.waiting_barrier
                 && room.peers.len() >= 2
@@ -374,12 +387,17 @@ async fn handle_room_message(
                 p.telemetry.status = status;
                 p.telemetry.local_file_matched = local_file_matched;
             }
-            let peers = room.peer_list();
             let now = state.server_now_ms();
-            room.broadcast(ServerMessage::PeersUpdated {
-                peers,
-                server_now_ms: now,
-            });
+            let should_broadcast_peers =
+                room.mode != RoomMode::Streamer || room.peers.len() <= 8 || (now - room.last_peers_broadcast_ms) >= 1500.0;
+            if should_broadcast_peers {
+                room.last_peers_broadcast_ms = now;
+                let peers = room.peer_list();
+                room.broadcast(ServerMessage::PeersUpdated {
+                    peers,
+                    server_now_ms: now,
+                });
+            }
         }
 
         ClientMessage::UpdateSettings { settings } => {
@@ -601,10 +619,11 @@ async fn handle_room_message(
             duration_ms,
             inspection,
         } => {
-            if role != PeerRole::Host {
+            let mut room = room_arc.write().await;
+            let is_provider = room.media_provider_peer_id.as_deref() == Some(peer_id);
+            if role != PeerRole::Host && !is_provider {
                 return;
             }
-            let mut room = room_arc.write().await;
             let descriptor = MediaDescriptor {
                 title,
                 file_name,
@@ -613,28 +632,42 @@ async fn handle_room_message(
                 mode: MediaSourceMode::LocalFileSync,
                 stream_url: None,
                 compat_stream_url: None,
+                hls_url: None,
                 external_id: None,
                 source_url: None,
                 duration_ms,
                 inspection,
+                audio_tracks: Vec::new(),
+                active_audio_track: 0,
+                video_remux_safe: false,
                 subtitles: Vec::new(),
                 ffmpeg_available: state.ffmpeg_available,
             };
             room.media_file_path = None;
             room.remote_media = None;
+            room.subtitle_offset_ms = 0.0;
             room.media = Some(descriptor.clone());
+            room.reset_all_user_ready();
+            let now_ms = state.server_now_ms();
             room.timeline = PlaybackTimeline {
                 seq: room.timeline.seq + 1,
                 is_playing: false,
                 anchor_media_ms: 0.0,
-                anchor_server_ms: state.server_now_ms(),
+                anchor_server_ms: now_ms,
                 playback_rate: 1.0,
                 waiting_barrier: false,
             };
+            room.timeline_history.clear();
+            room.record_timeline_event();
             let tl = room.timeline.clone();
             room.broadcast(ServerMessage::MediaUpdated {
                 media: Some(descriptor),
                 timeline: tl,
+            });
+            let peers = room.peer_list();
+            room.broadcast(ServerMessage::PeersUpdated {
+                peers,
+                server_now_ms: now_ms,
             });
         }
 
@@ -651,6 +684,7 @@ async fn handle_room_message(
                 mode: MediaSourceMode::CalibrationPattern,
                 stream_url: None,
                 compat_stream_url: None,
+                hls_url: None,
                 external_id: None,
                 source_url: None,
                 duration_ms: Some(600_000.0),
@@ -665,24 +699,281 @@ async fn handle_room_message(
                     needs_audio_transcode: false,
                     notes: vec!["Ideal para validar sincronia de frame e áudio em chamada antes do filme.".into()],
                 },
+                audio_tracks: Vec::new(),
+                active_audio_track: 0,
+                video_remux_safe: false,
                 subtitles: Vec::new(),
                 ffmpeg_available: state.ffmpeg_available,
             };
             room.media_file_path = None;
             room.remote_media = None;
+            room.subtitle_offset_ms = 0.0;
             room.media = Some(descriptor.clone());
+            room.reset_all_user_ready();
+            let now_ms = state.server_now_ms();
             room.timeline = PlaybackTimeline {
                 seq: room.timeline.seq + 1,
                 is_playing: false,
                 anchor_media_ms: 0.0,
-                anchor_server_ms: state.server_now_ms(),
+                anchor_server_ms: now_ms,
                 playback_rate: 1.0,
                 waiting_barrier: false,
             };
+            room.timeline_history.clear();
+            room.record_timeline_event();
             let tl = room.timeline.clone();
             room.broadcast(ServerMessage::MediaUpdated {
                 media: Some(descriptor),
                 timeline: tl,
+            });
+            let peers = room.peer_list();
+            room.broadcast(ServerMessage::PeersUpdated {
+                peers,
+                server_now_ms: now_ms,
+            });
+        }
+
+        ClientMessage::SelectAudioTrack { audio_track_index } => {
+            if role != PeerRole::Host {
+                let _ = tx.send(ServerMessage::Error {
+                    message: "Somente o Host pode trocar o canal de áudio da sala.".into(),
+                });
+                return;
+            }
+            if !state.ffmpeg_available {
+                let _ = tx.send(ServerMessage::Error {
+                    message: "FFmpeg portátil necessário para alternar faixas de áudio.".into(),
+                });
+                return;
+            }
+            let mut room = room_arc.write().await;
+            let room_key = room.id.clone();
+            let now = state.server_now_ms();
+            let cur_pos = room.timeline.expected_media_ms(now);
+            let was_playing = room.timeline.is_playing;
+
+            let updated_media = match room.media.as_mut() {
+                Some(m) => {
+                    if audio_track_index >= m.audio_tracks.len() {
+                        let _ = tx.send(ServerMessage::Error {
+                            message: "Canal de áudio selecionado não existe neste arquivo.".into(),
+                        });
+                        return;
+                    }
+                    let fp8 = &m.fingerprint[..m.fingerprint.len().min(8)];
+                    m.active_audio_track = audio_track_index;
+                    m.hls_url = Some(format!(
+                        "/api/rooms/{}/hls/a{}/index.m3u8?v={}",
+                        room_key, audio_track_index, fp8
+                    ));
+                    m.compat_stream_url = Some(format!(
+                        "/api/rooms/{}/stream-compat?v={}&audio={}",
+                        room_key, fp8, audio_track_index
+                    ));
+                    m.clone()
+                }
+                None => return,
+            };
+
+            room.timeline.seq += 1;
+            let seq = room.timeline.seq;
+            room.timeline.anchor_media_ms = cur_pos;
+            room.timeline.anchor_server_ms = now;
+            let use_barrier = was_playing && room.mode != RoomMode::Streamer;
+            room.timeline.waiting_barrier = use_barrier;
+            room.timeline.is_playing = was_playing;
+            if !use_barrier {
+                room.record_timeline_event();
+            }
+
+            let tl = room.timeline.clone();
+            room.broadcast(ServerMessage::AudioTrackUpdated {
+                media: updated_media,
+                timeline: tl,
+            });
+
+            if use_barrier {
+                let timeout_ms = room.settings.barrier_timeout_ms.clamp(8_000, 60_000);
+                let room_clone = room_arc.clone();
+                let state_clone = state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+                    let mut r = room_clone.write().await;
+                    if r.timeline.waiting_barrier && r.timeline.seq == seq {
+                        release_barrier(&mut r, state_clone.server_now_ms(), "audio_switch_timeout");
+                    }
+                });
+            }
+        }
+
+        ClientMessage::SetSubtitleOffset { offset_ms } => {
+            if role != PeerRole::Host {
+                let _ = tx.send(ServerMessage::Error {
+                    message: "Somente o Host pode ajustar a sincronia das legendas da sala.".into(),
+                });
+                return;
+            }
+            if !offset_ms.is_finite() {
+                return;
+            }
+            let clamped = offset_ms.clamp(-60_000.0, 60_000.0);
+            let mut room = room_arc.write().await;
+            room.subtitle_offset_ms = clamped;
+            room.broadcast(ServerMessage::SubtitleOffsetUpdated { offset_ms: clamped });
+        }
+
+        ClientMessage::TriggerLiveMarker => {
+            if role != PeerRole::Host {
+                let _ = tx.send(ServerMessage::Error {
+                    message: "Somente o Streamer (Host) pode disparar o sinal de sincronia da live.".into(),
+                });
+                return;
+            }
+            let mut room = room_arc.write().await;
+            let now = state.server_now_ms();
+            let id = room.next_marker_id;
+            room.next_marker_id += 1;
+            // Preserve previous consensus delay until first viewer clicks the new marker
+            let prev_consensus = room.live_marker.as_ref().and_then(|m| m.consensus_delay_ms);
+            room.live_delay_samples.clear();
+            let marker = LiveMarkerState {
+                marker_id: id,
+                triggered_server_ms: now,
+                sample_count: 0,
+                consensus_delay_ms: prev_consensus,
+            };
+            room.live_marker = Some(marker.clone());
+            room.broadcast(ServerMessage::LiveMarkerUpdated {
+                marker: Some(marker),
+            });
+        }
+
+        ClientMessage::ReportLiveDelay {
+            marker_id,
+            delay_ms,
+        } => {
+            if !delay_ms.is_finite() {
+                return;
+            }
+            let mut room = room_arc.write().await;
+            let valid_marker = room
+                .live_marker
+                .as_ref()
+                .map(|m| m.marker_id == marker_id)
+                .unwrap_or(false);
+            if !valid_marker {
+                return;
+            }
+            let clamped = delay_ms.clamp(0.0, 600_000.0);
+            room.live_delay_samples.insert(peer_id.to_string(), clamped);
+            let samples: Vec<f64> = room.live_delay_samples.values().copied().collect();
+            let consensus = compute_median_delay_ms(&samples);
+            let count = samples.len();
+            if let Some(ref mut marker) = room.live_marker {
+                marker.sample_count = count;
+                marker.consensus_delay_ms = consensus;
+                let updated = marker.clone();
+                room.broadcast(ServerMessage::LiveMarkerUpdated {
+                    marker: Some(updated),
+                });
+            }
+        }
+
+        ClientMessage::SetManualGroupDelay { delay_ms } => {
+            if role != PeerRole::Host {
+                let _ = tx.send(ServerMessage::Error {
+                    message: "Somente o Streamer (Host) pode definir o delay do grupo.".into(),
+                });
+                return;
+            }
+            if !delay_ms.is_finite() {
+                return;
+            }
+            let mut room = room_arc.write().await;
+            let clamped = delay_ms.clamp(0.0, 600_000.0);
+            let now = state.server_now_ms();
+            let id = room.next_marker_id;
+            room.next_marker_id += 1;
+            room.live_delay_samples.clear();
+            let marker = LiveMarkerState {
+                marker_id: id,
+                triggered_server_ms: now,
+                sample_count: 1,
+                consensus_delay_ms: Some(clamped),
+            };
+            room.live_marker = Some(marker.clone());
+            room.broadcast(ServerMessage::LiveMarkerUpdated {
+                marker: Some(marker),
+            });
+        }
+
+        ClientMessage::SetMediaProvider { target_peer_id } => {
+            if role != PeerRole::Host {
+                let _ = tx.send(ServerMessage::Error {
+                    message: "Somente o Host pode autorizar outra pessoa a streamar/enviar o vídeo.".into(),
+                });
+                return;
+            }
+            let mut room = room_arc.write().await;
+            let now = state.server_now_ms();
+            match target_peer_id {
+                Some(ref pid) if !pid.is_empty() => {
+                    let Some(target) = room.peers.get(pid) else {
+                        let _ = tx.send(ServerMessage::Error {
+                            message: "Participante não encontrado na sala.".into(),
+                        });
+                        return;
+                    };
+                    if target.telemetry.role == PeerRole::Host {
+                        let _ = tx.send(ServerMessage::Error {
+                            message: "O Host já possui permissão para carregar mídia.".into(),
+                        });
+                        return;
+                    }
+                    let target_name = target.telemetry.name.clone();
+                    let provider_token = room.media_provider_token.clone();
+                    room.media_provider_peer_id = Some(pid.clone());
+
+                    // Deliver secret provider_token ONLY to the delegated participant; others get None!
+                    for (id, peer) in &room.peers {
+                        let tok = if id == pid {
+                            Some(provider_token.clone())
+                        } else {
+                            None
+                        };
+                        let _ = peer.tx.send(ServerMessage::MediaProviderUpdated {
+                            peer_id: Some(pid.clone()),
+                            peer_name: Some(target_name.clone()),
+                            provider_token: tok,
+                        });
+                    }
+                }
+                _ => {
+                    room.media_provider_peer_id = None;
+                    room.broadcast(ServerMessage::MediaProviderUpdated {
+                        peer_id: None,
+                        peer_name: None,
+                        provider_token: None,
+                    });
+                }
+            }
+            let peers = room.peer_list();
+            room.broadcast(ServerMessage::PeersUpdated {
+                peers,
+                server_now_ms: now,
+            });
+        }
+
+        ClientMessage::SetUserReady { ready } => {
+            let mut room = room_arc.write().await;
+            let now = state.server_now_ms();
+            if let Some(peer) = room.peers.get_mut(peer_id) {
+                peer.telemetry.user_ready = ready;
+            }
+            let peers = room.peer_list();
+            room.broadcast(ServerMessage::PeersUpdated {
+                peers,
+                server_now_ms: now,
             });
         }
 
@@ -718,12 +1009,12 @@ fn initiate_play_or_barrier(
         .unwrap_or(false);
     let min_buf = room.settings.min_buffer_secs;
 
-    // Skip barrier only when solo (<= 1 peer) AND not waiting on a streaming buffer,
-    // OR when min_buffer_secs == 0 and solo.
-    if room.peers.len() <= 1 && (!is_streaming || min_buf <= 0.1) {
+    // Streamer mode NEVER blocks the Streamer on viewer buffering; solo also starts immediately!
+    if room.mode == RoomMode::Streamer || (room.peers.len() <= 1 && (!is_streaming || min_buf <= 0.1)) {
         room.timeline.is_playing = true;
         room.timeline.waiting_barrier = false;
-        room.timeline.anchor_server_ms = now + 100.0;
+        room.timeline.anchor_server_ms = now + 80.0;
+        room.record_timeline_event();
         let tl = room.timeline.clone();
         room.broadcast(ServerMessage::TimelineUpdate {
             timeline: tl,
@@ -771,6 +1062,7 @@ fn release_barrier(room: &mut Room, now_ms: f64, why: &str) {
     room.timeline.waiting_barrier = false;
     room.timeline.is_playing = true;
     room.timeline.anchor_server_ms = now_ms + lead_ms;
+    room.record_timeline_event();
     let tl = room.timeline.clone();
     room.broadcast(ServerMessage::TimelineUpdate {
         timeline: tl,

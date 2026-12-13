@@ -18,23 +18,27 @@ pub fn render_media_info(media: Option<&MediaDescriptor>, use_compat: bool) {
     dom::set_hidden("media-info-strip", false);
     dom::set_hidden(
         "btn-toggle-compat",
-        !(m.ffmpeg_available && m.compat_stream_url.is_some()),
+        !(m.ffmpeg_available && (m.hls_url.is_some() || m.compat_stream_url.is_some())),
     );
     if let Some(btn) = dom::el("btn-toggle-compat") {
         btn.set_text_content(Some(if use_compat {
-            "FFmpeg Compat: ATIVO"
+            "Modo Universal HLS: ATIVO"
         } else {
-            "Ativar FFmpeg Compat"
+            "Modo Universal (HLS)"
         }));
     }
 
-    let mode_label = match m.mode {
-        MediaSourceMode::HostStream => "Stream Direto HTTP Range",
-        MediaSourceMode::HostFfmpegCompat => "FFmpeg Remux/AAC",
-        MediaSourceMode::LocalFileSync => "Arquivo Local (0 Banda)",
-        MediaSourceMode::CalibrationPattern => "Calibração WASM 60fps",
-        MediaSourceMode::YouTube => "YouTube (0 Banda Host)",
-        MediaSourceMode::RemoteProxy => "Link Remoto / Google Drive (Proxy 2 MiB)",
+    let mode_label = if use_compat && m.hls_url.is_some() {
+        "HLS Universal (FFmpeg fMP4)"
+    } else {
+        match m.mode {
+            MediaSourceMode::HostStream => "Stream Direto HTTP Range",
+            MediaSourceMode::HostFfmpegCompat => "HLS Universal (FFmpeg fMP4)",
+            MediaSourceMode::LocalFileSync => "Arquivo Local (0 Banda)",
+            MediaSourceMode::CalibrationPattern => "Calibração WASM 60fps",
+            MediaSourceMode::YouTube => "YouTube (0 Banda Host)",
+            MediaSourceMode::RemoteProxy => "Link Remoto / Google Drive (Proxy Range)",
+        }
     };
 
     let v_codecs = if m.inspection.video_codecs.is_empty() {
@@ -49,11 +53,13 @@ pub fn render_media_info(media: Option<&MediaDescriptor>, use_compat: bool) {
     };
 
     let compat_badge = if m.inspection.needs_audio_transcode {
-        r#"<span class="badge badge-warn">Áudio AC3/DTS</span>"#
-    } else if m.inspection.chrome_native_likely {
+        r#"<span class="badge badge-warn">Áudio Convertido (HLS)</span>"#
+    } else if m.inspection.chrome_native_likely && m.inspection.firefox_native_likely {
         r#"<span class="badge badge-ok">Compatível</span>"#
+    } else if m.inspection.chrome_native_likely {
+        r#"<span class="badge badge-muted">HLS no Firefox</span>"#
     } else {
-        r#"<span class="badge badge-muted">Verificar Codec</span>"#
+        r#"<span class="badge badge-muted">Modo Universal</span>"#
     };
 
     let notes_html: String = m
@@ -69,10 +75,26 @@ pub fn render_media_info(media: Option<&MediaDescriptor>, use_compat: bool) {
         String::new()
     };
 
+    let audio_track_part = if m.audio_tracks.len() >= 2 {
+        let active_lbl = m
+            .audio_tracks
+            .get(m.active_audio_track)
+            .map(|t| t.label.as_str())
+            .unwrap_or("Padrão");
+        format!(
+            r#"<span class="badge badge-ok">{} faixas · Ativa: {}</span>"#,
+            m.audio_tracks.len(),
+            dom::escape_html(active_lbl)
+        )
+    } else {
+        String::new()
+    };
+
     let html = format!(
         r#"<div class="media-tags">
             <strong>{}</strong>
             <span class="badge badge-host">{}</span>
+            {}
             {}
             <code>{}</code>
             {}
@@ -82,6 +104,7 @@ pub fn render_media_info(media: Option<&MediaDescriptor>, use_compat: bool) {
         dom::escape_html(&m.title),
         mode_label,
         compat_badge,
+        audio_track_part,
         dom::escape_html(&m.inspection.container),
         size_part,
         dom::escape_html(&v_codecs),
@@ -120,7 +143,12 @@ pub fn sync_status_class_and_label(status: SyncStatus, unc_ms: f64) -> (&'static
     }
 }
 
-pub fn render_peers(peers: &[PeerTelemetry], my_peer_id: &str) {
+pub fn render_peers<F: Fn(Option<String>) + Clone + 'static>(
+    peers: &[PeerTelemetry],
+    my_peer_id: &str,
+    am_i_host: bool,
+    on_toggle_provider: F,
+) {
     dom::set_text("peer-count-badge", &peers.len().to_string());
 
     let mut roster_html = String::new();
@@ -130,6 +158,8 @@ pub fn render_peers(peers: &[PeerTelemetry], my_peer_id: &str) {
         let is_me = p.peer_id == my_peer_id;
         let role_badge = if p.role == PeerRole::Host {
             r#"<span class="badge badge-host">HOST</span>"#
+        } else if p.is_media_provider {
+            r#"<span class="badge badge-ok">MÍDIA</span>"#
         } else {
             r#"<span class="badge badge-guest">CONVIDADO</span>"#
         };
@@ -147,11 +177,27 @@ pub fn render_peers(peers: &[PeerTelemetry], my_peer_id: &str) {
         };
         let me_tag = if is_me { " (você)" } else { "" };
 
+        // Host can authorize/revoke any non-host participant to supply/stream video for the room!
+        let provider_btn = if am_i_host && p.role != PeerRole::Host {
+            if p.is_media_provider {
+                format!(
+                    r#" <button class="btn btn-primary btn-xs btn-set-provider" data-peer="" title="Revogar permissão de fornecedor de mídia">✓ Mídia</button>"#
+                )
+            } else {
+                format!(
+                    r#" <button class="btn btn-ghost btn-xs btn-set-provider" data-peer="{}" title="Autorizar esta pessoa a enviar ou streamar o vídeo da sala">Enviar Vídeo</button>"#,
+                    dom::escape_html(&p.peer_id)
+                )
+            }
+        } else {
+            String::new()
+        };
+
         let buf_str = dom::format_buffer_duration_ms(p.buffered_ahead_ms);
         roster_html.push_str(&format!(
             r#"<div class="mini-row">
                 <div>{} <strong>{}{}</strong>{}</div>
-                <div>{} <code>Buf {}</code> <code>{:+.0}ms</code></div>
+                <div>{} <code>Buf {}</code>{}</div>
             </div>"#,
             role_badge,
             dom::escape_html(&p.name),
@@ -159,7 +205,7 @@ pub fn render_peers(peers: &[PeerTelemetry], my_peer_id: &str) {
             local_badge,
             status_badge,
             buf_str,
-            p.personal_offset_ms
+            provider_btn
         ));
 
         tele_html.push_str(&format!(
@@ -181,6 +227,29 @@ pub fn render_peers(peers: &[PeerTelemetry], my_peer_id: &str) {
     }
     dom::set_html("peers-roster-list", &roster_html);
     dom::set_html("telemetry-peers-list", &tele_html);
+
+    if am_i_host {
+        if let Ok(btns) = dom::document().query_selector_all(".btn-set-provider") {
+            for i in 0..btns.length() {
+                if let Some(node) = btns.item(i) {
+                    if let Ok(el) = node.dyn_into::<web_sys::Element>() {
+                        let pid_attr = el.get_attribute("data-peer").unwrap_or_default();
+                        let cb_fn = on_toggle_provider.clone();
+                        let cb = Closure::wrap(Box::new(move || {
+                            let target = if pid_attr.is_empty() {
+                                None
+                            } else {
+                                Some(pid_attr.clone())
+                            };
+                            cb_fn(target);
+                        }) as Box<dyn FnMut()>);
+                        let _ = el.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+                        cb.forget();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Render the always-visible per-participant buffer monitor at the top of the right sidebar.
@@ -207,11 +276,24 @@ pub fn render_sidebar_buffers(
 
     let min_ms = (min_buffer_secs * 1000.0).max(0.0);
     let mut html = String::new();
+    let mut ready_count = 0usize;
+    let mut i_am_ready = false;
 
     for p in peers {
+        if p.user_ready {
+            ready_count += 1;
+        }
         let is_me = p.peer_id == my_peer_id;
+        if is_me {
+            i_am_ready = p.user_ready;
+        }
         let me_tag = if is_me { " (você)" } else { "" };
         let role_icon = if p.role == PeerRole::Host { "● " } else { "○ " };
+        let ready_pill = if p.user_ready {
+            r#"<span class="sbuf-ready-pill">PRONTO ✓</span>"#
+        } else {
+            ""
+        };
         let buf_ms = p.buffered_ahead_ms.max(0.0);
         let dur_txt = dom::format_buffer_duration_ms(buf_ms);
 
@@ -243,7 +325,7 @@ pub fn render_sidebar_buffers(
         html.push_str(&format!(
             r#"<div class="sbuf-row">
                 <div class="sbuf-top">
-                    <span class="sbuf-name">{}{}{}</span>
+                    <span class="sbuf-name">{}{}{}{}</span>
                     <span class="sbuf-val {}">{}</span>
                 </div>
                 <div class="sbuf-track"><div class="sbuf-fill {}" style="width:{:.1}%"></div></div>
@@ -251,6 +333,7 @@ pub fn render_sidebar_buffers(
             role_icon,
             dom::escape_html(&p.name),
             me_tag,
+            ready_pill,
             cls,
             label,
             cls,
@@ -259,6 +342,41 @@ pub fn render_sidebar_buffers(
     }
 
     dom::set_html("sidebar-buffer-list", &html);
+
+    let total = peers.len();
+    let all_ready = total > 0 && ready_count == total;
+    dom::set_text(
+        "ready-count-badge",
+        &if all_ready {
+            format!("✓ Todos prontos ({}/{})", ready_count, total)
+        } else {
+            format!("Prontos: {}/{}", ready_count, total)
+        },
+    );
+    dom::set_class(
+        "ready-count-badge",
+        if all_ready {
+            "ready-count-badge all-ready"
+        } else {
+            "ready-count-badge"
+        },
+    );
+    dom::set_text(
+        "btn-toggle-user-ready",
+        if i_am_ready {
+            "✓ Estou Pronto"
+        } else {
+            "Marcar Pronto"
+        },
+    );
+    dom::set_class(
+        "btn-toggle-user-ready",
+        if i_am_ready {
+            "btn btn-primary btn-xs ready-toggle-btn is-ready"
+        } else {
+            "btn btn-ghost btn-xs ready-toggle-btn"
+        },
+    );
 }
 
 pub fn render_buffer_overlay(

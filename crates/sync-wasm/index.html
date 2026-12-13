@@ -5,7 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CineSync WASM — Cinema Sincronizado (Rust + WebAssembly)</title>
   <link data-trunk rel="css" href="styles.css" />
+  <link data-trunk rel="copy-file" href="hls.min.js" />
   <link data-trunk rel="rust" data-wasm-opt="0" />
+  <script src="/hls.min.js"></script>
 </head>
 <body>
   <div id="toast-container" class="toast-container"></div>
@@ -43,6 +45,20 @@
         <div class="form-group">
           <label for="create-room-name">Nome da Sala</label>
           <input id="create-room-name" type="text" placeholder="Ex: Sessão Sexta à Noite" value="Sessão Cinema" maxlength="48" />
+        </div>
+        <div class="form-group">
+          <label for="create-room-mode">Modo da Sala</label>
+          <select id="create-room-mode">
+            <option value="voice_call" selected>Chamada de Voz (Discord / WhatsApp)</option>
+            <option value="streamer">Modo Streamer (Twitch / YouTube Live)</option>
+          </select>
+        </div>
+        <div id="streamer-live-url-group" class="form-group hidden">
+          <label for="create-streamer-live-url">Link da Live na Twitch ou YouTube (opcional)</label>
+          <input id="create-streamer-live-url" type="text" placeholder="Ex: https://twitch.tv/seucanal ou youtube.com/watch?v=..." maxlength="240" />
+          <p class="tiny-muted" style="margin:5px 0 0">
+            No Modo Streamer, você nunca é pausado pelos viewers, pode autorizar outra pessoa para enviar/streamar o vídeo e sincronizar o atraso da live falando "JÁ!" ou "BOTÃO!".
+          </p>
         </div>
         <div class="form-group">
           <label for="create-password">Senha (opcional)</label>
@@ -91,9 +107,37 @@
         <span>Desvios entre 15–350 ms são corrigidos suavemente via micro-ajuste de velocidade preservando o tom do áudio.</span>
       </div>
       <div class="feat">
-        <strong>Lab de Chamada de Voz</strong>
-        <span>Metrônomo Bip+Flash, detector acústico de palma via microfone em WASM e teste de reação sincronizada.</span>
+        <strong>Modo Streamer (Twitch / YouTube)</strong>
+        <span>Fale "JÁ!" na live, os viewers clicam em 1 botão e todos assistem sincronizados com a sua reação e o delay exato da transmissão.</span>
       </div>
+      <div class="feat">
+        <strong>Modo Smart TV &amp; Celular</strong>
+        <span>Abra <code>/tv</code> na Smart TV para entrar com o controle remoto, ou use direto no Android/iOS. <a href="/tv" style="color:#f2f2f2;text-decoration:underline">Abrir Modo TV</a></span>
+      </div>
+    </div>
+  </main>
+
+  <!-- ===================== SMART TV QUICK-JOIN SCREEN (/tv) ===================== -->
+  <main id="tv-join-view" class="tv-join-view hidden">
+    <div class="tv-join-card">
+      <div class="brand-row" style="justify-content:center">
+        <span class="brand-dot"></span>
+        <span class="brand-title">CineSync <span class="accent">TV</span></span>
+        <span class="tech-pill">Modo Controle Remoto · Baixa Memória</span>
+      </div>
+      <h1>Escolha a sala aberta ou digite o código</h1>
+      <div id="tv-active-rooms" class="tv-rooms-list">
+        <div class="muted">Procurando salas ativas na rede...</div>
+      </div>
+      <div class="tv-code-row">
+        <span class="tv-prefix">CINE-</span>
+        <input id="tv-room-code" type="text" maxlength="10" placeholder="7X4K" autocomplete="off" />
+        <input id="tv-room-password" type="password" maxlength="32" placeholder="Senha (opcional)" />
+        <button id="btn-tv-join" class="btn btn-primary btn-lg">Entrar em Tela Cheia</button>
+      </div>
+      <p class="tiny-muted" style="margin-top:12px;text-align:center">
+        Use as setas e OK do controle remoto. Pressione OK no player para liberar áudio/vídeo sincronizados.
+      </p>
     </div>
   </main>
 
@@ -145,7 +189,7 @@
       <!-- LEFT: Cinema Stage + Media Manager -->
       <section class="stage-column">
         <div id="stage-box" class="stage-box">
-          <video id="cinema-video" playsinline preload="auto" crossorigin="anonymous"></video>
+          <video id="cinema-video" playsinline webkit-playsinline preload="auto" crossorigin="anonymous"></video>
           <div id="youtube-player-wrap" class="youtube-wrap hidden">
             <div id="youtube-player-host"></div>
           </div>
@@ -159,9 +203,27 @@
               O Host pode escolher um arquivo <code>.mkv</code>, <code>.mp4</code> ou <code>.mpk</code> abaixo,
               ou carregar o <strong>Padrão de Calibração WASM</strong> para testar sincronia imediatamente.
             </p>
-            <button id="btn-quick-calibration" class="btn btn-emerald hidden">
-              Carregar Padrão de Calibração (60fps + Bip 1kHz)
-            </button>
+            <div class="btn-row" style="justify-content:center;margin-top:4px">
+              <button id="btn-empty-open-assistant" class="btn btn-primary hidden">
+                📂 Escolher ou Arrastar Filme
+              </button>
+              <button id="btn-quick-calibration" class="btn btn-emerald hidden">
+                Carregar Padrão de Calibração (60fps + Bip 1kHz)
+              </button>
+            </div>
+          </div>
+
+          <!-- Local File Needed Stage Prompt (shown if user closed modal before choosing LocalFileSync file) -->
+          <div id="stage-local-needed-overlay" class="stage-local-needed hidden">
+            <div class="local-needed-card">
+              <strong>Falta escolher o arquivo do filme no seu computador</strong>
+              <p id="stage-local-needed-desc" class="tiny-muted" style="margin:6px 0 12px">
+                Procure o arquivo na sua pasta Downloads e selecione abaixo.
+              </p>
+              <button id="btn-stage-open-local-assistant" class="btn btn-primary btn-lg">
+                📂 Abrir Assistente para Escolher Arquivo
+              </button>
+            </div>
           </div>
 
           <!-- Barrier / Scheduled Start Banner -->
@@ -183,6 +245,27 @@
             </div>
           </div>
 
+          <!-- Video Error Diagnostic Overlay (replaces silent black screen) -->
+          <div id="stage-error-overlay" class="stage-error-overlay hidden">
+            <div class="error-modal">
+              <strong id="stage-error-title">Não foi possível reproduzir este arquivo</strong>
+              <p id="stage-error-detail" class="tiny-muted" style="margin:6px 0 10px">
+                O navegador não conseguiu carregar ou decodificar o vídeo.
+              </p>
+              <div class="btn-row">
+                <button id="btn-retry-video" class="btn btn-primary btn-sm">Tentar Novamente</button>
+                <button id="btn-error-compat" class="btn btn-amber btn-sm hidden">Ativar FFmpeg Compat</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Browser Autoplay-Block Click Recovery Overlay -->
+          <div id="stage-autoplay-overlay" class="stage-autoplay-overlay hidden">
+            <button id="btn-unlock-autoplay" class="btn btn-primary autoplay-btn">
+              ▶ Clique para liberar vídeo e áudio sincronizados
+            </button>
+          </div>
+
           <!-- Voice-call Visual Flash Ring Overlay -->
           <div id="stage-flash" class="stage-flash hidden">
             <span id="stage-flash-label">BIP!</span>
@@ -201,18 +284,41 @@
             <option value="1.25">1.25x</option>
             <option value="1.5">1.50x</option>
           </select>
-          <label class="vol-wrap" title="Volume local">
+          <button id="btn-mute-toggle" class="btn btn-ghost btn-sm hidden" title="Ativar / silenciar som">Som</button>
+          <label id="volume-wrap" class="vol-wrap" title="Volume local">
             <span>Vol</span>
             <input id="volume-slider" type="range" min="0" max="1" step="0.02" value="0.9" class="vol-slider" />
           </label>
-          <select id="subtitle-select" class="select-sm hidden" title="Legendas">
+          <select id="audio-track-select" class="select-sm hidden" title="Canal de áudio da sala (Host)">
+            <option value="0">Áudio: Padrão</option>
+          </select>
+          <span id="audio-track-badge" class="badge badge-muted hidden" title="Canal de áudio escolhido pelo Host">Áudio</span>
+          <select id="subtitle-select" class="select-sm hidden" title="Legendas (individual)">
             <option value="-1">Legenda: Off</option>
           </select>
-          <button id="btn-toggle-compat" class="btn btn-amber btn-sm hidden" title="Alternar stream direto / FFmpeg compatibilidade">
-            FFmpeg Compat
+          <button id="btn-tv-offset" class="btn btn-ghost btn-sm hidden" title="Compensar atraso de áudio da TV">Áudio TV: 0ms</button>
+          <button id="btn-toggle-compat" class="btn btn-amber btn-sm hidden" title="Alternar stream direto / FFmpeg HLS universal">
+            Modo Universal (HLS)
           </button>
           <button id="btn-popout-transport" class="btn btn-ghost btn-sm" title="Abrir apenas o player em nova aba">↗</button>
           <button id="btn-fullscreen" class="btn btn-ghost btn-sm" title="Tela cheia">⛶</button>
+        </div>
+
+        <!-- Host Subtitle Synchronization Strip (shown when room has subtitles) -->
+        <div id="subtitle-sync-bar" class="subtitle-sync-bar hidden">
+          <div class="sub-sync-left">
+            <span class="muted">Sincronia da Legenda:</span>
+            <code id="sub-offset-val">0 ms</code>
+          </div>
+          <div id="sub-sync-host-controls" class="btn-row hidden">
+            <button class="btn btn-ghost btn-xs sub-nudge" data-delta="-2000">-2s</button>
+            <button class="btn btn-ghost btn-xs sub-nudge" data-delta="-500">-500ms</button>
+            <button class="btn btn-ghost btn-xs sub-nudge" data-delta="-100">-100ms</button>
+            <button class="btn btn-ghost btn-xs sub-nudge" data-delta="0">0ms</button>
+            <button class="btn btn-ghost btn-xs sub-nudge" data-delta="100">+100ms</button>
+            <button class="btn btn-ghost btn-xs sub-nudge" data-delta="500">+500ms</button>
+            <button class="btn btn-ghost btn-xs sub-nudge" data-delta="2000">+2s</button>
+          </div>
         </div>
 
         <!-- Active Media Diagnostic Strip -->
@@ -227,28 +333,36 @@
                 Selecione a sua cópia local do arquivo para assistir com 0ms de carregamento.
               </p>
             </div>
-            <label class="btn btn-emerald btn-sm file-btn">
-              Escolher Meu Arquivo Local
-              <input id="guest-local-file-input" type="file" hidden />
-            </label>
+            <div class="btn-row">
+              <button id="btn-guest-open-assistant" class="btn btn-primary btn-sm">
+                📂 Abrir Assistente Visual
+              </button>
+              <label class="btn btn-ghost btn-sm file-btn">
+                Trocar Arquivo
+                <input id="guest-local-file-input" type="file" accept="video/*,.mkv,.mpk,.mp4,.webm,.mov,.avi,.m4v" hidden />
+              </label>
+            </div>
           </div>
           <div id="guest-local-match-status" class="match-status"></div>
         </div>
 
-        <!-- Host Media Source Manager -->
+        <!-- Host / Media Provider Source Manager -->
         <section id="host-media-panel" class="card host-media-panel hidden">
+          <div id="media-provider-banner" class="provider-banner hidden">
+            <strong>Fornecedor de Mídia Autorizado</strong> — Você pode enviar o vídeo 1x para todos baixarem ou colar um link de stream ao vivo; o Host mantém o controle de Play/Pause.
+          </div>
           <div class="panel-tabs">
-            <button class="ptab active" data-mtab="disk">Disco Local</button>
-            <button class="ptab" data-mtab="link">YouTube / Drive / URL</button>
-            <button class="ptab" data-mtab="upload">Enviar Arquivo</button>
-            <button class="ptab" data-mtab="local">Arquivo Local (0 Banda)</button>
-            <button class="ptab" data-mtab="calib">Calibração</button>
+            <button id="ptab-disk" class="ptab active" data-mtab="disk">Disco Local</button>
+            <button id="ptab-link" class="ptab" data-mtab="link">YouTube / Drive / URL</button>
+            <button id="ptab-upload" class="ptab" data-mtab="upload">Enviar Arquivo (1x)</button>
+            <button id="ptab-local" class="ptab" data-mtab="local">Arquivo Local (0 Banda)</button>
+            <button id="ptab-calib" class="ptab" data-mtab="calib">Calibração</button>
           </div>
 
           <!-- Tab: YouTube / Google Drive / Direct URL -->
           <div id="mtab-link" class="mtab-body hidden">
             <p class="muted">
-              Cole um link do <strong>YouTube</strong> (<code>youtube.com/watch?v=...</code>, <code>youtu.be/...</code>), um filme público do <strong>Google Drive</strong> (<em>"Qualquer pessoa com o link"</em>) ou uma URL direta <code>.mp4</code>/<code>.mkv</code>/<code>.webm</code>.
+              Cole um link do <strong>YouTube</strong>, um filme público do <strong>Google Drive</strong> (<em>"Qualquer pessoa com o link"</em>) ou uma <strong>URL direta / servidor CineSync de outra pessoa</strong> (<code>.mp4</code>, <code>.mkv</code>, <code>.webm</code>, <code>/stream</code>).
             </p>
             <div class="disk-bar mt-6">
               <input id="remote-link-input" type="text" class="path-input" placeholder="https://www.youtube.com/watch?v=... ou https://drive.google.com/file/d/.../view" />
@@ -273,7 +387,7 @@
           <!-- Tab: Upload -->
           <div id="mtab-upload" class="mtab-body hidden">
             <p class="muted">
-              Envie um vídeo (<code>.mkv</code>, <code>.mp4</code>, <code>.mpk</code>, <code>.webm</code>) ou legenda (<code>.srt</code>, <code>.vtt</code>) para o servidor local distribuir via HTTP Range.
+              Envie o vídeo <strong>1 vez</strong> (<code>.mkv</code>, <code>.mp4</code>, <code>.mpk</code>, <code>.webm</code>) ou legenda (<code>.srt</code>, <code>.vtt</code>, <code>.ass</code>) para todos pré-baixarem antes de dar Play (ou salvarem com o botão <em>Baixar Filme 1x</em>).
             </p>
             <div class="upload-row">
               <input id="upload-file-input" type="file" />
@@ -289,7 +403,7 @@
             </p>
             <label class="btn btn-emerald btn-sm file-btn">
               Selecionar Arquivo Local (Sem Upload)
-              <input id="host-local-file-input" type="file" hidden />
+              <input id="host-local-file-input" type="file" accept="video/*,.mkv,.mpk,.mp4,.webm,.mov,.avi,.m4v" hidden />
             </label>
           </div>
 
@@ -320,29 +434,107 @@
             </label>
           </div>
           <div id="sidebar-buffer-list" class="sidebar-buffer-list"></div>
+          <div id="ready-check-bar" class="ready-check-bar">
+            <span id="ready-count-badge" class="ready-count-badge">Prontos: 0/1</span>
+            <button id="btn-toggle-user-ready" class="btn btn-ghost btn-xs ready-toggle-btn" title="Avise a sala quando seu vídeo já baixou o suficiente para dar Play">
+              Marcar Pronto
+            </button>
+          </div>
           <div id="prefetch-status-row" class="prefetch-status-row hidden">
             <span id="prefetch-status-text" class="tiny-muted" style="margin:0"></span>
-            <button id="btn-swap-local-cache" class="btn btn-primary btn-xs hidden">Usar Cópia Local</button>
+            <div class="btn-row" style="gap:4px">
+              <button id="btn-swap-local-cache" class="btn btn-primary btn-xs hidden">Usar Cópia Local</button>
+              <a id="btn-download-movie-once" class="btn btn-ghost btn-xs hidden" download title="Baixar o arquivo de vídeo 1 vez para deixar salvo no seu PC">↓ Baixar (1x)</a>
+            </div>
           </div>
+          <button id="btn-open-file-assistant" class="btn btn-ghost btn-sm assistant-launch-btn hidden" title="Abrir tela guiada para baixar 100% ou escolher o arquivo certo no computador">
+            📂 Assistente: Baixar 100% / Arquivo
+          </button>
         </section>
 
         <nav class="side-tabs">
-          <button class="stab active" data-stab="lab">Chamada</button>
+          <button id="stab-lab-btn" class="stab active" data-stab="lab">Chamada</button>
           <button class="stab" data-stab="telemetry">Métricas</button>
           <button class="stab" data-stab="peers">Sala (<span id="peer-count-badge">1</span>)</button>
           <button class="stab" data-stab="chat">Chat</button>
         </nav>
 
-        <!-- TAB 1: VOICE-CALL SYNC & REACTION LAB -->
+        <!-- TAB 1: VOICE CALL OR STREAMER LIVE SYNC -->
         <div id="stab-lab" class="stab-body">
+          <!-- STREAMER MODE SYNC PANEL (shown only in RoomMode::Streamer) -->
+          <div id="streamer-sync-card" class="subcard streamer-card hidden">
+            <div class="row-between">
+              <h4>Sincronia da Live (Streamer)</h4>
+              <span id="live-delay-badge" class="code-pill">0.0 s</span>
+            </div>
+
+            <!-- Streamer (Host) controls -->
+            <div id="streamer-host-controls" class="hidden">
+              <p class="tiny-muted">
+                Clique abaixo e fale <strong>"JÁ!"</strong> ou <strong>"BOTÃO!"</strong> na sua live (Twitch/YouTube). Todos os viewers clicam ao ouvir você e ficam sincronizados entre si e com a sua reação.
+              </p>
+              <button id="btn-trigger-live-marker" class="btn btn-primary btn-lg" style="margin-bottom:8px">
+                Disparar Sinal de Live (Fale "JÁ!")
+              </button>
+              <div id="streamer-marker-status" class="tiny-muted" style="margin-bottom:8px">
+                Nenhum sinal disparado ainda. Delay atual do grupo: 0.0 s.
+              </div>
+              <div class="tiny-muted" style="margin-bottom:4px">Ajuste manual do delay do grupo (opcional):</div>
+              <div class="btn-row">
+                <button class="btn btn-ghost btn-xs group-delay-set" data-ms="0">0s</button>
+                <button class="btn btn-ghost btn-xs group-delay-set" data-ms="10000">10s</button>
+                <button class="btn btn-ghost btn-xs group-delay-set" data-ms="30000">30s</button>
+                <button class="btn btn-ghost btn-xs group-delay-set" data-ms="60000">1min</button>
+                <button class="btn btn-ghost btn-xs group-delay-nudge" data-delta="-5000">-5s</button>
+                <button class="btn btn-ghost btn-xs group-delay-nudge" data-delta="5000">+5s</button>
+              </div>
+            </div>
+
+            <!-- Viewer (Convidado) controls -->
+            <div id="streamer-viewer-controls" class="hidden">
+              <p id="viewer-marker-prompt" class="tiny-muted">
+                Quando ouvir o Streamer dizer <strong>"JÁ!"</strong> ou <strong>"BOTÃO!"</strong> na live, clique imediatamente abaixo (ou aperte <strong>ESPAÇO</strong>):
+              </p>
+              <button id="btn-viewer-heard-marker" class="live-sync-cta" disabled>
+                Aguardando Streamer disparar o sinal na live...
+              </button>
+              <div id="viewer-delay-status" class="tiny-muted mt-6">
+                Delay sincronizado do grupo: 0.0 s
+              </div>
+              <label class="check-row">
+                <input id="chk-follow-group-delay" type="checkbox" checked />
+                <span>Seguir delay do grupo (todos os viewers juntos)</span>
+              </label>
+              <div class="btn-row mt-6">
+                <button class="btn btn-ghost btn-xs viewer-delay-nudge" data-delta="-5000">-5s</button>
+                <button class="btn btn-ghost btn-xs viewer-delay-nudge" data-delta="-1000">-1s</button>
+                <button class="btn btn-ghost btn-xs viewer-delay-nudge" data-delta="-200">-0.2s</button>
+                <button class="btn btn-ghost btn-xs viewer-delay-nudge" data-delta="0">0</button>
+                <button class="btn btn-ghost btn-xs viewer-delay-nudge" data-delta="200">+0.2s</button>
+                <button class="btn btn-ghost btn-xs viewer-delay-nudge" data-delta="1000">+1s</button>
+                <button class="btn btn-ghost btn-xs viewer-delay-nudge" data-delta="5000">+5s</button>
+              </div>
+            </div>
+
+            <!-- Optional Streamer Live Mini-Embed (Twitch / YouTube Live) -->
+            <div id="streamer-live-embed-box" class="mt-6 hidden">
+              <button id="btn-toggle-live-embed" class="btn btn-ghost btn-sm" style="width:100%">
+                Abrir Live do Streamer aqui
+              </button>
+              <div id="streamer-live-iframe-wrap" class="live-embed-wrap hidden">
+                <iframe id="streamer-live-iframe" allow="autoplay; encrypted-media; fullscreen" allowfullscreen></iframe>
+              </div>
+            </div>
+          </div>
+
           <!-- Audio Output / Bluetooth / Voice Call Compensation -->
-          <div class="subcard">
+          <div id="voice-audio-card" class="subcard">
             <div class="row-between">
               <h4>Compensação de Áudio</h4>
               <span id="personal-offset-badge" class="code-pill">0 ms</span>
             </div>
             <p class="tiny-muted">
-              Fone Bluetooth ou TV atrasa o som? Aumente para <code>+120ms</code> ~ <code>+220ms</code> para seu vídeo adiantar e sua reação sair junta na chamada!
+              A sincronia do vídeo já é automática. Só ajuste abaixo se usar fone Bluetooth ou Smart TV (ex.: <code>+120ms</code> ~ <code>+220ms</code>).
             </p>
             <input id="offset-slider" type="range" min="-500" max="500" step="5" value="0" class="full-slider" />
             <div class="btn-row">
@@ -358,20 +550,20 @@
             </div>
           </div>
 
-          <!-- Test 1: Synchronized Audiovisual Pulse (Metronome for Voice Call) -->
-          <div class="subcard">
+          <!-- Optional Bip Test for Voice Call (the only practical call-sync test) -->
+          <div id="voice-pulse-card" class="subcard">
             <div class="row-between">
-              <h4>1. Pulso de Chamada (Bip + Flash)</h4>
+              <h4>Bip de Teste em Chamada (Opcional)</h4>
               <span id="pulse-status-badge" class="badge badge-muted">PARADO</span>
             </div>
             <p class="tiny-muted">
-              Dispara um <strong>BIP + FLASH</strong> no mesmo milissegundo em todos os PCs. Na chamada de voz, digam <em>"JÁ!"</em> ou batam palma no bip para conferir o alinhamento!
+              Dispara um <strong>BIP + FLASH</strong> simultâneo para conferir na chamada de voz se o fone Bluetooth ou TV de alguém está atrasado.
             </p>
             <div class="pulse-visual-row">
               <div id="pulse-orb" class="pulse-orb">BIP</div>
               <div class="pulse-controls">
                 <div class="btn-row">
-                  <button id="btn-start-pulse" class="btn btn-primary btn-sm">Iniciar Pulso (2s)</button>
+                  <button id="btn-start-pulse" class="btn btn-primary btn-sm">Iniciar Bip (2s)</button>
                   <button id="btn-stop-pulse" class="btn btn-ghost btn-sm hidden">Parar</button>
                 </div>
                 <label class="check-row">
@@ -379,7 +571,7 @@
                   <span>Som do Bip (1000 Hz)</span>
                 </label>
                 <button id="btn-toggle-mic" class="btn btn-ghost btn-xs">
-                  Ativar Detector de Palma/Voz (Mic)
+                  Medir com Microfone (Opcional)
                 </button>
               </div>
             </div>
@@ -389,42 +581,9 @@
             </div>
             <div id="acoustic-reports-list" class="mini-list"></div>
           </div>
-
-          <!-- Test 2: Synchronized Reaction Benchmark -->
-          <div class="subcard">
-            <div class="row-between">
-              <h4>2. Teste de Reação Sincronizada</h4>
-              <span id="reaction-round-badge" class="badge badge-muted">PRONTO</span>
-            </div>
-            <p class="tiny-muted">
-              Sinal surpresa simultâneo em todos os navegadores. Aperte <strong>ESPAÇO</strong> ou clique no botão assim que piscar branco + tocar o bip.
-            </p>
-            <div class="btn-row">
-              <button id="btn-start-reaction" class="btn btn-emerald btn-sm">Iniciar (3 Rodadas)</button>
-              <button id="btn-next-reaction" class="btn btn-primary btn-sm hidden">Próxima Rodada</button>
-              <button id="btn-stop-reaction" class="btn btn-ghost btn-sm hidden">Encerrar</button>
-            </div>
-            <button id="reaction-pad" class="reaction-pad idle" disabled>
-              Aguardando Host iniciar teste de reação...
-            </button>
-            <div id="reaction-verdict-box" class="verdict-box hidden"></div>
-            <div id="reaction-table" class="mini-list"></div>
-          </div>
-
-          <!-- Test 3: Automated Stress & PLL Convergence Test -->
-          <div class="subcard">
-            <div class="row-between">
-              <h4>3. Teste Automático de Precisão (PLL)</h4>
-              <button id="btn-start-stress" class="btn btn-amber btn-xs">Rodar Teste</button>
-            </div>
-            <p class="tiny-muted">
-              Injeta <code>+110ms</code> de desvio sintético nos clientes e verifica se o motor PLL em WebAssembly reconverge suavemente para &lt;35ms.
-            </p>
-            <div id="stress-report-box" class="stress-box hidden"></div>
-          </div>
         </div>
 
-        <!-- TAB 2: LIVE WASM TELEMETRY OSCILLOSCOPE -->
+        <!-- TAB 2: LIVE WASM TELEMETRY OSCILLOSCOPE + DIAGNOSTICS -->
         <div id="stab-telemetry" class="stab-body hidden">
           <div class="subcard">
             <div class="row-between">
@@ -446,6 +605,16 @@
           <div class="subcard">
             <h4>Sincronia por Participante</h4>
             <div id="telemetry-peers-list" class="mini-list"></div>
+          </div>
+          <div class="subcard">
+            <div class="row-between">
+              <h4>Diagnóstico PLL (Avançado)</h4>
+              <button id="btn-start-stress" class="btn btn-ghost btn-xs">Testar PLL</button>
+            </div>
+            <p class="tiny-muted">
+              Teste técnico opcional: injeta <code>+110ms</code> sintéticos e verifica a reconvergência automática do controlador PLL.
+            </p>
+            <div id="stress-report-box" class="stress-box hidden"></div>
           </div>
         </div>
 
@@ -529,14 +698,363 @@
       </aside>
     </div>
   </div>
-  <!-- Paced Background Full-File Preloader (downloads 2 MiB chunks past 15s min buffer without blocking WS) -->
+
+  <!-- ===================== GUIDED VISUAL FILE & 100% DOWNLOAD OVERLAY ===================== -->
+  <div id="file-assistant-overlay" class="fa-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="fa-title">
+    <div class="fa-modal">
+      <div class="fa-header">
+        <div>
+          <h2 id="fa-title" class="fa-title">Preparar Filme</h2>
+          <p id="fa-subtitle" class="fa-subtitle">
+            Escolha a forma mais fácil de deixar o vídeo pronto no seu aparelho.
+          </p>
+        </div>
+        <button id="btn-close-file-assistant" class="btn btn-ghost btn-sm" title="Fechar (Esc)">✕ Fechar</button>
+      </div>
+
+      <!-- Expected Movie Identity Card (helps non-tech users recognize the exact file) -->
+      <div id="fa-expected-card" class="fa-expected-card hidden">
+        <div class="fa-kicker" id="fa-expected-kicker">ARQUIVO QUE VOCÊ PRECISA PROCURAR</div>
+        <div class="fa-expected-name-row">
+          <code id="fa-expected-name" class="fa-expected-name">filme.mp4</code>
+          <button id="btn-fa-copy-name" class="btn btn-ghost btn-xs" title="Copiar o nome exato para pesquisar na pasta Downloads">
+            Copiar nome
+          </button>
+        </div>
+        <div id="fa-expected-meta" class="fa-expected-meta"></div>
+        <p id="fa-folder-tip" class="fa-folder-tip">
+          Dica: procure na sua pasta <strong>Downloads</strong> um arquivo com este mesmo nome e tamanho.
+        </p>
+      </div>
+
+      <!-- Section 1: Automatic 100% Browser Preload (for HostStream / RemoteProxy) -->
+      <div id="fa-auto-download-section" class="fa-section hidden">
+        <div class="fa-step-badge">OPÇÃO 1 · MAIS FÁCIL (AUTOMÁTICO)</div>
+        <h3 class="fa-sec-title">Deixar o site baixar 100% sozinho</h3>
+        <p class="fa-sec-desc">
+          Você não precisa procurar nenhuma pasta. O navegador baixa o filme inteiro em segundo plano para assistir sem travar.
+        </p>
+        <div class="fa-progress-box">
+          <div class="row-between" style="margin-bottom:6px">
+            <strong id="fa-dl-status-text" style="font-size:13px">Preparando download...</strong>
+            <span id="fa-dl-pct-badge" class="code-pill">0%</span>
+          </div>
+          <div class="fa-bar-track">
+            <div id="fa-dl-bar-fill" class="fa-bar-fill" style="width:0%"></div>
+          </div>
+        </div>
+        <div class="btn-row mt-8">
+          <button id="btn-fa-enable-auto-dl" class="btn btn-primary btn-sm hidden">
+            ▶ Ativar download 100% automático
+          </button>
+          <button id="btn-fa-swap-now" class="btn btn-primary btn-sm hidden">
+            ✓ Usar cópia 100% carregada agora
+          </button>
+          <button id="btn-fa-continue-watching" class="btn btn-ghost btn-sm">
+            Assistir enquanto baixa em 2º plano
+          </button>
+        </div>
+      </div>
+
+      <!-- Section 2: Host / Media Provider Simple Mode Selector (when picking a file to share with the room) -->
+      <div id="fa-host-mode-section" class="fa-section hidden">
+        <div class="fa-step-badge">PASSO 1 · COMO SEUS AMIGOS VÃO ASSISTIR?</div>
+        <div class="fa-choice-grid">
+          <button id="btn-fa-host-upload" class="fa-choice-btn active" type="button">
+            <strong>Enviar 1 vez para todos</strong>
+            <span>Seus amigos só abrem o link e o vídeo já carrega (e eles podem baixar 100%).</span>
+          </button>
+          <button id="btn-fa-host-local" class="fa-choice-btn" type="button">
+            <strong>Todos já têm o arquivo (0 Banda)</strong>
+            <span>Ninguém precisa subir o vídeo — cada pessoa só aponta o arquivo já salvo no PC.</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Section 3: Save 1x to PC + Visual Drag-and-Drop Local File Selector -->
+      <div id="fa-local-select-section" class="fa-section">
+        <div id="fa-local-step-badge" class="fa-step-badge">SELECIONAR ARQUIVO NO SEU COMPUTADOR</div>
+        <h3 id="fa-local-sec-title" class="fa-sec-title">Escolha o arquivo do filme</h3>
+        <p id="fa-local-sec-desc" class="fa-sec-desc">
+          O botão abaixo já filtra para mostrar apenas arquivos de vídeo, facilitando encontrar o filme certo.
+        </p>
+
+        <!-- Optional 1-click Save-to-PC step (shown in HostStream / RemoteProxy) -->
+        <div id="fa-save-pc-row" class="fa-save-pc-row hidden">
+          <a id="btn-fa-download-pc" class="btn btn-ghost btn-sm" download>
+            ↓ 1. Baixar arquivo para o computador (1x)
+          </a>
+          <div id="fa-download-started-tip" class="fa-inline-tip hidden">
+            ✓ Download iniciado! Quando terminar na barra do navegador, clique em <strong>Escolher Arquivo</strong> abaixo (pasta <strong>Downloads</strong>) ou arraste o arquivo direto para o quadrado pontilhado.
+          </div>
+        </div>
+
+        <!-- Already using local override status bar -->
+        <div id="fa-local-active-row" class="fa-local-active-row hidden">
+          <span id="fa-local-active-text">✓ Usando sua cópia local do computador (100% pronto · 0 banda)</span>
+          <button id="btn-fa-back-to-stream" class="btn btn-ghost btn-xs hidden">Voltar para stream do servidor</button>
+        </div>
+
+        <!-- Large Drag & Drop Zone -->
+        <div id="fa-dropzone" class="fa-dropzone">
+          <div class="fa-drop-icon">📂</div>
+          <div id="fa-drop-title" class="fa-drop-title">Arraste o arquivo do filme para cá</div>
+          <div id="fa-drop-hint" class="fa-drop-hint">
+            ou clique no botão abaixo para abrir a pasta <strong>Downloads</strong> (mostra só vídeos)
+          </div>
+          <label class="btn btn-primary btn-lg fa-pick-btn">
+            <span id="fa-pick-btn-label">📂 Escolher Arquivo do Filme</span>
+            <input id="fa-file-input" type="file" accept="video/*,.mkv,.mpk,.mp4,.webm,.mov,.avi,.m4v" hidden />
+          </label>
+        </div>
+
+        <!-- Instant Visual Verification Feedback (Match / Mismatch / Wrong file type / Upload progress) -->
+        <div id="fa-verify-box" class="fa-verify-box hidden">
+          <div id="fa-verify-title" class="fa-verify-title"></div>
+          <div id="fa-verify-body" class="fa-verify-body"></div>
+          <div id="fa-verify-actions" class="btn-row mt-8">
+            <button id="btn-fa-confirm-watch" class="btn btn-primary btn-sm hidden">
+              ▶ Começar a Assistir Agora
+            </button>
+            <button id="btn-fa-repick" class="btn btn-primary btn-sm hidden">
+              📂 Escolher o Arquivo Certo
+            </button>
+            <button id="btn-fa-use-anyway" class="btn btn-ghost btn-sm hidden">
+              Usar este arquivo mesmo assim
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Platform Capabilities, Universal HLS (hls.js + Native), Real-time Subtitle Shifter & Wake Lock -->
   <script>
     (function () {
-      const CHUNK_BYTES = 2 * 1024 * 1024; // Aligned to Rust server's 2 MiB chunk cap
-      const MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2.0 GiB safety ceiling
+      const ua = navigator.userAgent || "";
+      const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+      const isFirefox = /Firefox\//i.test(ua);
+      const isTVUA = /Tizen|SMART-TV|Web0S|webOS|Android.*TV|AFT[A-Z]|BRAVIA|CrKey|Roku|Vidaa|Vizio|PlayStation|Xbox/i.test(ua);
+      const isTVUrl = (window.location.pathname || "").toLowerCase() === "/tv"
+        || new URLSearchParams(window.location.search).get("view") === "tv";
+      const isSmartTV = isTVUA || isTVUrl;
+      const isMobile = isIOS || /Android|Mobile|Silk/i.test(ua) || (navigator.maxTouchPoints > 0 && window.innerWidth <= 900);
+      const devMem = Number(navigator.deviceMemory || 0);
+      const isLowMemory = isSmartTV || isMobile || (devMem > 0 && devMem <= 4);
+
+      function supportsNativeHls() {
+        const v = document.createElement("video");
+        return !!(v && v.canPlayType && v.canPlayType("application/vnd.apple.mpegurl"));
+      }
+      function supportsHlsJs() {
+        return typeof window.Hls !== "undefined" && typeof window.Hls.isSupported === "function" && window.Hls.isSupported();
+      }
+
+      window.__cinesyncPlatform = {
+        isIOS: function () { return isIOS; },
+        isMobile: function () { return isMobile; },
+        isSmartTV: function () { return isSmartTV; },
+        isFirefox: function () { return isFirefox; },
+        isLowMemory: function () { return isLowMemory; },
+        canUseHls: function () { return supportsHlsJs() || supportsNativeHls(); },
+        setPreservesPitch: function (video, val) {
+          if (!video) return;
+          try {
+            if ("preservesPitch" in video) video.preservesPitch = !!val;
+            if ("mozPreservesPitch" in video) video.mozPreservesPitch = !!val;
+            if ("webkitPreservesPitch" in video) video.webkitPreservesPitch = !!val;
+          } catch (_) {}
+        },
+        enterFullscreen: function (target, video) {
+          try {
+            if (isIOS && video && typeof video.webkitEnterFullscreen === "function") {
+              video.webkitEnterFullscreen();
+              return;
+            }
+            if (target && typeof target.requestFullscreen === "function") {
+              target.requestFullscreen();
+              return;
+            }
+            if (target && typeof target.webkitRequestFullscreen === "function") {
+              target.webkitRequestFullscreen();
+              return;
+            }
+            if (video && typeof video.webkitEnterFullscreen === "function") {
+              video.webkitEnterFullscreen();
+            }
+          } catch (_) {}
+        },
+      };
+
+      // Unified HLS player (uses hls.js on Chrome/Firefox/Brave/Android/Linux; native HLS on iOS/Safari/Smart TVs)
+      let hlsInstance = null;
+      let hlsActive = false;
+
+      window.__cinesyncHls = {
+        load: function (video, url, startSec) {
+          this.destroy();
+          if (!video || !url) return false;
+          const pos = Number.isFinite(startSec) && startSec > 0 ? startSec : 0;
+
+          // Prefer native HLS on iOS/Safari (WebKit MSE is unavailable on iPhone); use hls.js everywhere else
+          if (!isIOS && supportsHlsJs()) {
+            const hls = new window.Hls({
+              startPosition: pos,
+              enableWorker: true,
+              lowLatencyMode: false,
+              maxBufferLength: isLowMemory ? 30 : 600,
+              maxMaxBufferLength: isLowMemory ? 60 : 1800,
+              maxBufferSize: isLowMemory ? 60 * 1024 * 1024 : 512 * 1024 * 1024,
+              backBufferLength: isLowMemory ? 10 : 60,
+              manifestLoadingTimeOut: 20000,
+              manifestLoadingMaxRetry: 4,
+              levelLoadingTimeOut: 20000,
+              fragLoadingTimeOut: 20000,
+            });
+            hlsInstance = hls;
+            hlsActive = true;
+            let mediaRecoveryTries = 0;
+
+            hls.on(window.Hls.Events.ERROR, function (_ev, data) {
+              if (!data) return;
+              if (!data.fatal) {
+                if (data.details === "bufferStalledError" || data.details === "bufferNudgeOnStall") {
+                  try { hls.startLoad(); } catch (_) {}
+                }
+                return;
+              }
+              if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
+                try { hls.startLoad(); } catch (_) {}
+              } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryTries < 2) {
+                mediaRecoveryTries += 1;
+                try { hls.recoverMediaError(); } catch (_) {}
+              } else {
+                const detail = (data.details || "HLS fatal error") + (data.response && data.response.code ? " (HTTP " + data.response.code + ")" : "");
+                video.dispatchEvent(new CustomEvent("cinesync-hls-error", { detail: detail }));
+              }
+            });
+
+            hls.loadSource(url);
+            hls.attachMedia(video);
+            return true;
+          }
+
+          if (supportsNativeHls()) {
+            hlsActive = true;
+            if (pos > 0.05) {
+              const onMeta = function () {
+                video.removeEventListener("loadedmetadata", onMeta);
+                try { video.currentTime = pos; } catch (_) {}
+              };
+              video.addEventListener("loadedmetadata", onMeta);
+            }
+            video.src = url;
+            video.load();
+            return true;
+          }
+          return false;
+        },
+        destroy: function () {
+          hlsActive = false;
+          if (hlsInstance) {
+            try { hlsInstance.destroy(); } catch (_) {}
+            hlsInstance = null;
+          }
+        },
+        isActive: function () { return hlsActive; },
+        nudgeStall: function (targetSec) {
+          if (hlsActive && hlsInstance) {
+            try {
+              const pos = Number.isFinite(targetSec) && targetSec >= 0 ? targetSec : -1;
+              hlsInstance.startLoad(pos);
+            } catch (_) {}
+          }
+        },
+      };
+
+      // Instant in-memory WebVTT cue timing shifter (0ms delay, works across all modern browsers)
+      function shiftTrackCues(track, offsetSec) {
+        if (!track || !track.cues || track.cues.length === 0) return false;
+        let shiftedAny = false;
+        for (let i = 0; i < track.cues.length; i++) {
+          const cue = track.cues[i];
+          if (typeof cue.__csOrigStart !== "number") {
+            cue.__csOrigStart = cue.startTime;
+            cue.__csOrigEnd = cue.endTime;
+          }
+          const ns = Math.max(0, cue.__csOrigStart + offsetSec);
+          const ne = Math.max(ns + 0.05, cue.__csOrigEnd + offsetSec);
+          try {
+            cue.startTime = ns;
+            cue.endTime = ne;
+            shiftedAny = true;
+          } catch (_) {
+            return false;
+          }
+        }
+        return shiftedAny;
+      }
+
+      window.__cinesyncSubs = {
+        applyOffset: function (video, offsetMs) {
+          if (!video || !video.textTracks) return false;
+          const offSec = (Number(offsetMs) || 0) / 1000.0;
+          let ok = false;
+          for (let i = 0; i < video.textTracks.length; i++) {
+            if (shiftTrackCues(video.textTracks[i], offSec)) {
+              ok = true;
+            }
+          }
+          return ok;
+        },
+        watchTrack: function (trackEl, video, offsetMs) {
+          if (!trackEl) return;
+          trackEl.addEventListener("load", function () {
+            if (trackEl.track) {
+              shiftTrackCues(trackEl.track, (Number(offsetMs) || 0) / 1000.0);
+            }
+          });
+        },
+      };
+
+      // Screen Wake Lock (prevents mobile/TV screens from dimming during playback)
+      let wakeLockSentinel = null;
+      let wantWakeLock = false;
+      async function refreshWakeLock() {
+        if (!navigator.wakeLock || typeof navigator.wakeLock.request !== "function") return;
+        if (wantWakeLock && document.visibilityState === "visible") {
+          if (!wakeLockSentinel) {
+            try {
+              wakeLockSentinel = await navigator.wakeLock.request("screen");
+              wakeLockSentinel.addEventListener("release", function () { wakeLockSentinel = null; });
+            } catch (_) {}
+          }
+        } else if (wakeLockSentinel) {
+          try { await wakeLockSentinel.release(); } catch (_) {}
+          wakeLockSentinel = null;
+        }
+      }
+      document.addEventListener("visibilitychange", refreshWakeLock);
+      window.__cinesyncWakeLock = {
+        setActive: function (active) {
+          const next = !!active;
+          if (next === wantWakeLock) return;
+          wantWakeLock = next;
+          refreshWakeLock();
+        },
+      };
+    })();
+  </script>
+
+  <!-- Paced Background Full-File Preloader (downloads 4 MiB chunks past 15s min buffer without colliding with <video> cache) -->
+  <script>
+    (function () {
+      const CHUNK_BYTES = 4 * 1024 * 1024; // Aligned to Rust server's 4 MiB chunk cap
+      const MAX_BYTES = 3 * 1024 * 1024 * 1024; // 3.0 GiB desktop full-file ceiling
 
       let enabled = true;
-      let shouldYield = false;
+      let shouldYield = true; // Wait for <video> initial metadata first, then download at max speed!
+      let fastMode = true; // Fast pacing while paused (before Play); gentler pacing during live Play
       let active = false;
       let completed = false;
       let swapped = false;
@@ -565,13 +1083,15 @@
         active = true;
         let offset = downloadedBytes;
         let retries = 0;
+        const sep = currentUrl.indexOf("?") >= 0 ? "&" : "?";
+        const fetchUrl = currentUrl + sep + "prefetch=1";
 
         while (myRun === runId && offset < totalBytes) {
           if (!enabled) {
             active = false;
             return;
           }
-          // Yield to 15s initial barrier or low live playback buffer so playback & WS stay #1 priority
+          // Yield to <video> initial load, 15s barrier, or low live playback buffer so playback & WS stay #1 priority
           while (myRun === runId && enabled && shouldYield) {
             await sleep(220);
           }
@@ -583,8 +1103,9 @@
           const end = Math.min(offset + CHUNK_BYTES - 1, totalBytes - 1);
           abortCtrl = new AbortController();
           try {
-            const resp = await fetch(currentUrl, {
+            const resp = await fetch(fetchUrl, {
               headers: { Range: "bytes=" + offset + "-" + end },
+              cache: "no-store",
               signal: abortCtrl.signal,
             });
             if (myRun !== runId) {
@@ -604,8 +1125,8 @@
             offset += buf.byteLength;
             downloadedBytes = offset;
             retries = 0;
-            // Gentle 110ms breather between chunks prevents uplink/tunnel bufferbloat
-            await sleep(110);
+            // Fast 15ms pacing while paused (maximizes download before Play); 60ms breather while playing
+            await sleep(fastMode ? 15 : 60);
           } catch (err) {
             if (myRun !== runId) {
               active = false;
@@ -638,6 +1159,12 @@
         start: function (url, sizeBytes, mimeType) {
           this.reset();
           if (!url || !Number.isFinite(sizeBytes) || sizeBytes <= 0) return;
+          // Protect Mobile & Smart TV browsers from OOM crashes by skipping full-file RAM Blob prefetch!
+          if (window.__cinesyncPlatform && window.__cinesyncPlatform.isLowMemory()) {
+            skippedTooLarge = true;
+            totalBytes = sizeBytes;
+            return;
+          }
           if (sizeBytes > MAX_BYTES) {
             skippedTooLarge = true;
             totalBytes = sizeBytes;
@@ -651,6 +1178,7 @@
           completed = false;
           swapped = false;
           skippedTooLarge = false;
+          shouldYield = true;
           if (enabled) {
             const myRun = ++runId;
             pump(myRun);
@@ -658,6 +1186,7 @@
         },
         reset: function () {
           runId += 1;
+          shouldYield = true;
           if (abortCtrl) {
             try { abortCtrl.abort(); } catch (_) {}
             abortCtrl = null;
@@ -687,6 +1216,9 @@
         },
         setYield: function (val) {
           shouldYield = !!val;
+        },
+        setFastMode: function (val) {
+          fastMode = !!val;
         },
         isActive: function () { return active; },
         isCompleted: function () { return completed; },

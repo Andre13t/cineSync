@@ -12,13 +12,17 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 async fn spawn_test_server() -> SocketAddr {
+    spawn_test_server_opts(false).await
+}
+
+async fn spawn_test_server_opts(ffmpeg_available: bool) -> SocketAddr {
     sync_server::remote_media::ensure_tls_provider();
     let state = AppState::new(
         0,
         vec!["127.0.0.1".into()],
         None,
         std::env::temp_dir(),
-        false,
+        ffmpeg_available,
     );
     let app = build_router(state, None);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -446,7 +450,7 @@ async fn mkv_local_load_ebml_inspection_http_range_206_and_srt_to_vtt() {
     assert_eq!(resp.status().as_u16(), 206);
     assert_eq!(
         resp.headers().get("content-type").unwrap().to_str().unwrap(),
-        "video/webm"
+        "video/x-matroska"
     );
     assert_eq!(
         resp.headers()
@@ -469,11 +473,11 @@ async fn mkv_local_load_ebml_inspection_http_range_206_and_srt_to_vtt() {
     assert!(vtt.contains("00:00:02.100 --> 00:00:05.400"));
     assert!(vtt.contains("Teste de legenda sincronizada!"));
 
-    // Verify open-ended Range: bytes=0- on a >2MiB file is capped to 2MiB to prevent bufferbloat
+    // Verify open-ended Range: bytes=0- on a >4MiB file is capped to 4MiB to prevent bufferbloat
     let big_mkv_path = temp_dir.join("big_movie.mkv");
     let mut big_bytes = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82];
     big_bytes.extend_from_slice(b"matroska____V_MPEG4/ISO/AVC____A_AAC____");
-    big_bytes.resize(3 * 1024 * 1024, 0xAB);
+    big_bytes.resize(5 * 1024 * 1024, 0xAB);
     std::fs::write(&big_mkv_path, &big_bytes).unwrap();
 
     let big_desc: MediaDescriptor = http
@@ -507,10 +511,10 @@ async fn mkv_local_load_ebml_inspection_http_range_206_and_srt_to_vtt() {
             .unwrap()
             .to_str()
             .unwrap(),
-        format!("bytes 0-2097151/{}", 3 * 1024 * 1024)
+        format!("bytes 0-4194303/{}", 5 * 1024 * 1024)
     );
     let capped_body = capped_resp.bytes().await.unwrap();
-    assert_eq!(capped_body.len(), 2 * 1024 * 1024);
+    assert_eq!(capped_body.len(), 4 * 1024 * 1024);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -551,13 +555,13 @@ async fn youtube_and_remote_proxy_links_work_with_2mb_range_cap() {
     assert_eq!(yt_desc.mode, sync_core::MediaSourceMode::YouTube);
     assert_eq!(yt_desc.external_id.as_deref(), Some("dQw4w9WgXcQ"));
 
-    // 2. Test RemoteProxy mode against a local mock remote HTTP file server (3 MiB synthetic .mkv)
+    // 2. Test RemoteProxy mode against a local mock remote HTTP file server (5 MiB synthetic .mkv)
     let temp_dir = std::env::temp_dir().join(format!("cinesync_remote_{}", created.room_id));
     std::fs::create_dir_all(&temp_dir).unwrap();
     let mock_path = temp_dir.join("cloud_movie.mkv");
     let mut mock_bytes = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82];
     mock_bytes.extend_from_slice(b"matroska____V_MPEG4/ISO/AVC____A_OPUS____");
-    mock_bytes.resize(3 * 1024 * 1024, 0x42);
+    mock_bytes.resize(5 * 1024 * 1024, 0x42);
     std::fs::write(&mock_path, &mock_bytes).unwrap();
 
     // Load into a second room as a raw source server so we can proxy its HTTP stream URL!
@@ -609,7 +613,7 @@ async fn youtube_and_remote_proxy_links_work_with_2mb_range_cap() {
     assert!(proxy_desc.inspection.container.contains("Matroska"));
     assert!(proxy_desc.inspection.video_codecs.iter().any(|c| c.contains("H.264")));
 
-    // Fetch via `/stream-remote` with open-ended Range: bytes=0- -> verify 206 capped to 2 MiB!
+    // Fetch via `/stream-remote` with open-ended Range: bytes=0- -> verify 206 capped to 4 MiB!
     let proxy_stream_url = format!("http://{}{}", addr, proxy_desc.stream_url.unwrap());
     let resp = http
         .get(&proxy_stream_url)
@@ -619,8 +623,558 @@ async fn youtube_and_remote_proxy_links_work_with_2mb_range_cap() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 206);
     let body = resp.bytes().await.unwrap();
-    assert_eq!(body.len(), 2 * 1024 * 1024);
+    assert_eq!(body.len(), 4 * 1024 * 1024);
     assert_eq!(&body[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn subtitle_offset_sync_tv_room_list_and_multi_audio_hls_work() {
+    let has_ffmpeg = sync_server::network::detect_ffmpeg_available();
+    let addr = spawn_test_server_opts(has_ffmpeg).await;
+    let http = reqwest::Client::new();
+
+    let created: CreateRoomResponse = http
+        .post(format!("http://{}/api/rooms", addr))
+        .json(&serde_json::json!({ "room_name": "Sala TV & Multi-Audio" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1. Verify GET /api/rooms lists active room for Smart TV quick-join
+    let rooms_list: Vec<serde_json::Value> = http
+        .get(format!("http://{}/api/rooms", addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        rooms_list.iter().any(|r| r["room_id"] == created.room_id),
+        "Active room should appear in /api/rooms for Smart TV quick join"
+    );
+
+    // 2. Connect Host & Guest over WS
+    let ws_url = format!("ws://{}/ws", addr);
+    let (mut host_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_send(
+        &mut host_ws,
+        &ClientMessage::Join {
+            room_id: created.room_id.clone(),
+            name: "Host".into(),
+            host_token: Some(created.host_token.clone()),
+            password: None,
+        },
+    )
+    .await;
+    let _ = ws_recv_server(&mut host_ws).await;
+
+    let (mut guest_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_send(
+        &mut guest_ws,
+        &ClientMessage::Join {
+            room_id: created.room_id.clone(),
+            name: "Guest".into(),
+            host_token: None,
+            password: None,
+        },
+    )
+    .await;
+    let _ = ws_recv_server(&mut guest_ws).await;
+
+    // 3. Create temp media + SRT subtitle (real 2-track MKV if ffmpeg is available, else synthetic MKV)
+    let temp_dir = std::env::temp_dir().join(format!("cinesync_multi_{}", created.room_id));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mkv_path = temp_dir.join("filme_dual.mkv");
+    let srt_path = temp_dir.join("filme_dual.srt");
+    std::fs::write(
+        &srt_path,
+        "1\r\n00:00:01,000 --> 00:00:03,000\r\nTeste de legenda sincronizada!\r\n",
+    )
+    .unwrap();
+
+    let has_ffmpeg = sync_server::network::find_ffmpeg_binary().is_some();
+    if let Some(ffmpeg) = sync_server::network::find_ffmpeg_binary() {
+        let status = std::process::Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=4:size=320x240:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=4",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:a:0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-metadata:s:a:0",
+                "language=por",
+                "-metadata:s:a:0",
+                "title=Dublado",
+                "-metadata:s:a:1",
+                "language=eng",
+                "-metadata:s:a:1",
+                "title=Original",
+            ])
+            .arg(&mkv_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "FFmpeg should synthesize 2-audio-track MKV");
+    } else {
+        let mut fake = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82];
+        fake.extend_from_slice(b"matroska____V_MPEG4/ISO/AVC____A_AAC____");
+        fake.resize(64 * 1024, 0x11);
+        std::fs::write(&mkv_path, &fake).unwrap();
+    }
+
+    let desc: MediaDescriptor = http
+        .post(format!(
+            "http://{}/api/rooms/{}/media/local-path",
+            addr, created.room_id
+        ))
+        .json(&serde_json::json!({
+            "host_token": created.host_token,
+            "file_path": mkv_path.to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(!desc.subtitles.is_empty(), "Sibling SRT should be auto-loaded");
+
+    // 4. Test Host SetSubtitleOffset -> broadcast to Guest + shifted WebVTT served by HTTP
+    ws_send(
+        &mut host_ws,
+        &ClientMessage::SetSubtitleOffset { offset_ms: 1_500.0 },
+    )
+    .await;
+
+    let got_offset = loop {
+        if let ServerMessage::SubtitleOffsetUpdated { offset_ms } =
+            ws_recv_server(&mut guest_ws).await
+        {
+            break offset_ms;
+        }
+    };
+    assert!((got_offset - 1_500.0).abs() < 0.1);
+
+    let sub_url = format!("http://{}{}", addr, desc.subtitles[0].url);
+    let vtt_body = http.get(&sub_url).send().await.unwrap().text().await.unwrap();
+    assert!(
+        vtt_body.contains("00:00:02.500 --> 00:00:04.500"),
+        "Server VTT should reflect +1500ms Host offset, got:\n{}",
+        vtt_body
+    );
+
+    // 5. If FFmpeg/ffprobe is installed, test multi-audio detection, SelectAudioTrack WS switch, and HLS playlist + segment!
+    if has_ffmpeg && sync_server::network::find_ffprobe_binary().is_some() {
+        assert_eq!(desc.audio_tracks.len(), 2, "Expected 2 audio tracks from ffprobe");
+        assert!(desc.video_remux_safe, "H.264 yuv420p should be zero-CPU remux safe");
+        assert!(desc.hls_url.is_some());
+
+        // Host switches audio track from 0 (Português) -> 1 (Inglês)
+        ws_send(
+            &mut host_ws,
+            &ClientMessage::SelectAudioTrack {
+                audio_track_index: 1,
+            },
+        )
+        .await;
+
+        let updated_media = loop {
+            if let ServerMessage::AudioTrackUpdated { media, .. } =
+                ws_recv_server(&mut guest_ws).await
+            {
+                break media;
+            }
+        };
+        assert_eq!(updated_media.active_audio_track, 1);
+        let hls_url = updated_media.hls_url.expect("HLS URL for track 1");
+        assert!(hls_url.contains("/hls/a1/index.m3u8"));
+
+        // Fetch HLS playlist & verify fMP4 init + segments are served cleanly!
+        let m3u8 = http
+            .get(format!("http://{}{}", addr, hls_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(m3u8.status().as_u16(), 200);
+        let m3u8_txt = m3u8.text().await.unwrap();
+        assert!(m3u8_txt.contains("#EXTM3U"));
+        assert!(m3u8_txt.contains("init.mp4"));
+        assert!(m3u8_txt.contains(".m4s"));
+
+        let init_resp = http
+            .get(format!(
+                "http://{}/api/rooms/{}/hls/a1/init.mp4",
+                addr, created.room_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status().as_u16(), 200);
+        assert!(init_resp.bytes().await.unwrap().len() > 64);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn streamer_mode_live_delay_consensus_and_media_provider_delegation_work() {
+    let addr = spawn_test_server().await;
+    let http = reqwest::Client::new();
+
+    // 1. Create room in Streamer Mode with Twitch live URL
+    let created: CreateRoomResponse = http
+        .post(format!("http://{}/api/rooms", addr))
+        .json(&serde_json::json!({
+            "room_name": "Watch Party Twitch",
+            "mode": "streamer",
+            "streamer_live_url": "https://www.twitch.tv/canal_teste"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created.mode, sync_core::RoomMode::Streamer);
+
+    // 2. Connect Streamer (Host), Friend (to be delegated Media Provider), and Viewer
+    let ws_url = format!("ws://{}/ws", addr);
+    let (mut host_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_send(
+        &mut host_ws,
+        &ClientMessage::Join {
+            room_id: created.room_id.clone(),
+            name: "Streamer".into(),
+            host_token: Some(created.host_token.clone()),
+            password: None,
+        },
+    )
+    .await;
+    let host_joined = ws_recv_server(&mut host_ws).await;
+    match host_joined {
+        ServerMessage::Joined { snapshot, .. } => {
+            assert_eq!(snapshot.room_mode, sync_core::RoomMode::Streamer);
+            assert!(!snapshot.settings.auto_pause_on_buffer);
+            assert_eq!(snapshot.settings.min_buffer_secs, 0.0);
+        }
+        other => panic!("Expected Joined, got {:?}", other),
+    }
+
+    let (mut friend_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_send(
+        &mut friend_ws,
+        &ClientMessage::Join {
+            room_id: created.room_id.clone(),
+            name: "AmigoMod".into(),
+            host_token: None,
+            password: None,
+        },
+    )
+    .await;
+    let friend_peer_id = match ws_recv_server(&mut friend_ws).await {
+        ServerMessage::Joined { peer_id, .. } => peer_id,
+        other => panic!("Expected Joined for friend, got {:?}", other),
+    };
+
+    let (mut viewer_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_send(
+        &mut viewer_ws,
+        &ClientMessage::Join {
+            room_id: created.room_id.clone(),
+            name: "Viewer1".into(),
+            host_token: None,
+            password: None,
+        },
+    )
+    .await;
+    let _ = ws_recv_server(&mut viewer_ws).await;
+
+    // 3. Host delegates AmigoMod as Media Provider -> ONLY AmigoMod receives secret provider_token!
+    ws_send(
+        &mut host_ws,
+        &ClientMessage::SetMediaProvider {
+            target_peer_id: Some(friend_peer_id.clone()),
+        },
+    )
+    .await;
+
+    let provider_token = loop {
+        if let ServerMessage::MediaProviderUpdated {
+            peer_id,
+            provider_token,
+            ..
+        } = ws_recv_server(&mut friend_ws).await
+        {
+            assert_eq!(peer_id.as_deref(), Some(friend_peer_id.as_str()));
+            break provider_token.expect("Delegated friend must receive provider_token");
+        }
+    };
+
+    // Viewer MUST NOT receive provider_token
+    loop {
+        if let ServerMessage::MediaProviderUpdated {
+            peer_id,
+            provider_token,
+            ..
+        } = ws_recv_server(&mut viewer_ws).await
+        {
+            assert_eq!(peer_id.as_deref(), Some(friend_peer_id.as_str()));
+            assert!(provider_token.is_none(), "Regular viewer must never get provider_token");
+            break;
+        }
+    }
+
+    // 4. Delegated friend loads a YouTube video for the room using provider_token!
+    let loaded: MediaDescriptor = http
+        .post(format!(
+            "http://{}/api/rooms/{}/media/link",
+            addr, created.room_id
+        ))
+        .json(&serde_json::json!({
+            "host_token": provider_token,
+            "url": "https://youtu.be/dQw4w9WgXcQ"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(loaded.mode, sync_core::MediaSourceMode::YouTube);
+
+    // 5. Streamer triggers live sync marker ("JÁ!" / "BOTÃO!") -> both guests report delays -> consensus median!
+    ws_send(&mut host_ws, &ClientMessage::TriggerLiveMarker).await;
+    let marker_id = loop {
+        if let ServerMessage::LiveMarkerUpdated {
+            marker: Some(m),
+        } = ws_recv_server(&mut viewer_ws).await
+        {
+            assert_eq!(m.sample_count, 0);
+            break m.marker_id;
+        }
+    };
+
+    ws_send(
+        &mut friend_ws,
+        &ClientMessage::ReportLiveDelay {
+            marker_id,
+            delay_ms: 58_000.0,
+        },
+    )
+    .await;
+    ws_send(
+        &mut viewer_ws,
+        &ClientMessage::ReportLiveDelay {
+            marker_id,
+            delay_ms: 62_000.0,
+        },
+    )
+    .await;
+
+    let final_consensus = loop {
+        if let ServerMessage::LiveMarkerUpdated {
+            marker: Some(m),
+        } = ws_recv_server(&mut host_ws).await
+        {
+            if m.sample_count == 2 {
+                break m.consensus_delay_ms.unwrap();
+            }
+        }
+    };
+    assert!(
+        (final_consensus - 60_000.0).abs() < 0.1,
+        "Expected median 60000ms, got {}",
+        final_consensus
+    );
+
+    // 6. Streamer Play MUST skip barrier immediately (never wait on viewers!)
+    ws_send(
+        &mut host_ws,
+        &ClientMessage::RequestPlay {
+            media_ms: 10_000.0,
+            playback_rate: Some(1.0),
+        },
+    )
+    .await;
+    loop {
+        if let ServerMessage::TimelineUpdate { timeline, .. } = ws_recv_server(&mut host_ws).await {
+            if timeline.is_playing {
+                assert!(
+                    !timeline.waiting_barrier,
+                    "Streamer mode must start immediately without blocking on viewers"
+                );
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mov_pcm_audio_triggers_hls_transcode_and_user_ready_button_syncs() {
+    let has_ffmpeg = sync_server::network::find_ffmpeg_binary().is_some();
+    let addr = spawn_test_server_opts(has_ffmpeg).await;
+    let http = reqwest::Client::new();
+
+    let created: CreateRoomResponse = http
+        .post(format!("http://{}/api/rooms", addr))
+        .json(&serde_json::json!({ "room_name": "Sala MOV & Pronto" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws_url = format!("ws://{}/ws", addr);
+    let (mut host_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_send(
+        &mut host_ws,
+        &ClientMessage::Join {
+            room_id: created.room_id.clone(),
+            name: "Host".into(),
+            host_token: Some(created.host_token.clone()),
+            password: None,
+        },
+    )
+    .await;
+    let _ = ws_recv_server(&mut host_ws).await;
+
+    let (mut guest_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_send(
+        &mut guest_ws,
+        &ClientMessage::Join {
+            room_id: created.room_id.clone(),
+            name: "Convidado".into(),
+            host_token: None,
+            password: None,
+        },
+    )
+    .await;
+    let _ = ws_recv_server(&mut guest_ws).await;
+
+    // 1. Test Ready Check button (`SetUserReady`) across Host & Guest
+    ws_send(&mut guest_ws, &ClientMessage::SetUserReady { ready: true }).await;
+    loop {
+        if let ServerMessage::PeersUpdated { peers, .. } = ws_recv_server(&mut host_ws).await {
+            if peers.iter().any(|p| p.name == "Convidado" && p.user_ready) {
+                break;
+            }
+        }
+    }
+
+    // 2. Synthesize a real QuickTime .MOV with uncompressed PCM (pcm_s16le) audio (the exact format that is silent in Firefox!)
+    let temp_dir = std::env::temp_dir().join(format!("cinesync_mov_{}", created.room_id));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mov_path = temp_dir.join("video_iphone_pcm.mov");
+
+    if let Some(ffmpeg) = sync_server::network::find_ffmpeg_binary() {
+        let status = std::process::Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=3:size=320x240:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&mov_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "FFmpeg should synthesize QuickTime MOV with PCM audio");
+    } else {
+        let mut fake = vec![0x00, 0x00, 0x00, 0x14];
+        fake.extend_from_slice(b"ftypqt  ____avc1____sowt____");
+        fake.resize(64 * 1024, 0x22);
+        std::fs::write(&mov_path, &fake).unwrap();
+    }
+
+    let desc: MediaDescriptor = http
+        .post(format!(
+            "http://{}/api/rooms/{}/media/local-path",
+            addr, created.room_id
+        ))
+        .json(&serde_json::json!({
+            "host_token": created.host_token,
+            "file_path": mov_path.to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(
+        desc.inspection.needs_audio_transcode,
+        "QuickTime MOV with PCM audio MUST flag needs_audio_transcode=true so Firefox gets HLS AAC audio!"
+    );
+    assert!(
+        !desc.inspection.firefox_native_likely,
+        "QuickTime MOV MUST set firefox_native_likely=false"
+    );
+
+    // Loading a new media must reset user_ready back to false for everyone
+    loop {
+        if let ServerMessage::PeersUpdated { peers, .. } = ws_recv_server(&mut guest_ws).await {
+            if peers.iter().all(|p| !p.user_ready) {
+                break;
+            }
+        }
+    }
+
+    // Verify HLS fMP4 + AAC stream actually generates and serves HTTP 200 OK for this MOV!
+    if has_ffmpeg {
+        let hls_url = desc.hls_url.expect("MOV must expose HLS URL when FFmpeg is present");
+        let resp = http
+            .get(format!("http://{}{}", addr, hls_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("#EXTM3U") && body.contains("init.mp4"));
+    }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

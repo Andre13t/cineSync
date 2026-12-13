@@ -1,3 +1,4 @@
+use crate::hls::RoomHlsManager;
 use crate::tunnel::TunnelManager;
 use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
@@ -6,11 +7,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use sync_core::{
-    AcousticPulseReport, ChatMessage, MediaDescriptor, PeerRole, PeerTelemetry, PlaybackTimeline,
-    ReactionTestState, RoomSettings, RoomSnapshot, ServerMessage, StressTestReport, SyncPulseState,
-    SyncStatus,
+    AcousticPulseReport, ChatMessage, LiveMarkerState, MediaDescriptor, PeerRole, PeerTelemetry,
+    PlaybackTimeline, ReactionTestState, RoomMode, RoomSettings, RoomSnapshot, ServerMessage,
+    StressTestReport, SyncPulseState, SyncStatus, TimelineEvent,
 };
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 
 pub type ClientTx = mpsc::UnboundedSender<ServerMessage>;
 
@@ -19,6 +20,8 @@ pub struct SubtitleEntry {
     pub id: String,
     pub label: String,
     pub vtt_content: String,
+    pub language: Option<String>,
+    pub embedded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -41,13 +44,24 @@ pub struct Room {
     pub name: String,
     pub host_token: String,
     pub password: Option<String>,
+    pub mode: RoomMode,
+    pub streamer_live_url: Option<String>,
+    pub media_provider_peer_id: Option<String>,
+    pub media_provider_token: String,
     pub media: Option<MediaDescriptor>,
     /// Actual file path on host disk when streaming from host.
     pub media_file_path: Option<PathBuf>,
     /// Active remote video proxy (Google Drive public file or direct HTTP media URL).
     pub remote_media: Option<RemoteProxySource>,
     pub subtitles: HashMap<String, SubtitleEntry>,
+    pub subtitle_offset_ms: f64,
+    pub hls: Arc<Mutex<RoomHlsManager>>,
     pub timeline: PlaybackTimeline,
+    pub timeline_history: Vec<TimelineEvent>,
+    pub live_marker: Option<LiveMarkerState>,
+    pub live_delay_samples: HashMap<String, f64>,
+    pub next_marker_id: u64,
+    pub last_peers_broadcast_ms: f64,
     pub settings: RoomSettings,
     pub peers: HashMap<String, PeerEntry>,
     pub pulse: Option<SyncPulseState>,
@@ -60,18 +74,42 @@ pub struct Room {
 }
 
 impl Room {
-    pub fn new(id: String, name: String, host_token: String, password: Option<String>) -> Self {
+    pub fn new(
+        id: String,
+        name: String,
+        host_token: String,
+        password: Option<String>,
+        mode: RoomMode,
+        streamer_live_url: Option<String>,
+    ) -> Self {
+        let mut settings = RoomSettings::default();
+        if mode == RoomMode::Streamer {
+            settings.guests_can_control = false;
+            settings.auto_pause_on_buffer = false;
+            settings.min_buffer_secs = 0.0;
+        }
         Self {
             id,
             name,
             host_token,
             password,
+            mode,
+            streamer_live_url,
+            media_provider_peer_id: None,
+            media_provider_token: generate_secret_token(24),
             media: None,
             media_file_path: None,
             remote_media: None,
             subtitles: HashMap::new(),
+            subtitle_offset_ms: 0.0,
+            hls: Arc::new(Mutex::new(RoomHlsManager::default())),
             timeline: PlaybackTimeline::default(),
-            settings: RoomSettings::default(),
+            timeline_history: Vec::new(),
+            live_marker: None,
+            live_delay_samples: HashMap::new(),
+            next_marker_id: 1,
+            last_peers_broadcast_ms: 0.0,
+            settings,
             peers: HashMap::new(),
             pulse: None,
             reaction_test: None,
@@ -83,21 +121,68 @@ impl Room {
         }
     }
 
+    pub fn is_authorized_media_token(&self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        token == self.host_token
+            || (self.media_provider_peer_id.is_some() && token == self.media_provider_token)
+    }
+
+    pub fn record_timeline_event(&mut self) {
+        if self.timeline.waiting_barrier {
+            return;
+        }
+        let ev = TimelineEvent {
+            seq: self.timeline.seq,
+            server_ms: self.timeline.anchor_server_ms,
+            is_playing: self.timeline.is_playing,
+            anchor_media_ms: self.timeline.anchor_media_ms,
+            playback_rate: self.timeline.playback_rate,
+        };
+        if self.timeline_history.len() >= 250 {
+            self.timeline_history.remove(0);
+        }
+        self.timeline_history.push(ev);
+    }
+
     pub fn peer_list(&self) -> Vec<PeerTelemetry> {
         let mut list: Vec<PeerTelemetry> = self
             .peers
             .values()
-            .map(|p| p.telemetry.clone())
+            .map(|p| {
+                let mut t = p.telemetry.clone();
+                t.is_media_provider = self.media_provider_peer_id.as_deref()
+                    == Some(t.peer_id.as_str());
+                t
+            })
             .collect();
         list.sort_by(|a, b| {
-            let ra = if a.role == PeerRole::Host { 0 } else { 1 };
-            let rb = if b.role == PeerRole::Host { 0 } else { 1 };
+            let ra = if a.role == PeerRole::Host {
+                0
+            } else if a.is_media_provider {
+                1
+            } else {
+                2
+            };
+            let rb = if b.role == PeerRole::Host {
+                0
+            } else if b.is_media_provider {
+                1
+            } else {
+                2
+            };
             ra.cmp(&rb).then_with(|| a.name.cmp(&b.name))
         });
         list
     }
 
     pub fn snapshot(&self, server_now_ms: f64) -> RoomSnapshot {
+        let provider_name = self
+            .media_provider_peer_id
+            .as_deref()
+            .and_then(|id| self.peers.get(id))
+            .map(|p| p.telemetry.name.clone());
         RoomSnapshot {
             room_id: self.id.clone(),
             room_name: self.name.clone(),
@@ -111,6 +196,13 @@ impl Room {
             acoustic_reports: self.acoustic_reports.clone(),
             stress_report: self.stress_report.clone(),
             chat: self.chat.clone(),
+            subtitle_offset_ms: self.subtitle_offset_ms,
+            room_mode: self.mode,
+            streamer_live_url: self.streamer_live_url.clone(),
+            media_provider_peer_id: self.media_provider_peer_id.clone(),
+            media_provider_name: provider_name,
+            live_marker: self.live_marker.clone(),
+            timeline_history: self.timeline_history.clone(),
         }
     }
 
@@ -129,6 +221,12 @@ impl Room {
 
     pub fn all_peers_ready_for(&self, seq: u64) -> bool {
         !self.peers.is_empty() && self.peers.values().all(|p| p.telemetry.ready_seq >= seq)
+    }
+
+    pub fn reset_all_user_ready(&mut self) {
+        for peer in self.peers.values_mut() {
+            peer.telemetry.user_ready = false;
+        }
     }
 }
 
@@ -178,6 +276,8 @@ impl AppState {
         &self,
         room_name: String,
         password: Option<String>,
+        mode: RoomMode,
+        streamer_live_url: Option<String>,
     ) -> (String, String, String) {
         let room_id = generate_room_code();
         let host_token = generate_secret_token(28);
@@ -190,12 +290,18 @@ impl AppState {
             let t = p.trim().to_string();
             if t.is_empty() { None } else { Some(t) }
         });
+        let clean_live = streamer_live_url.and_then(|u| {
+            let t = u.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        });
 
         let room = Arc::new(RwLock::new(Room::new(
             room_id.clone(),
             clean_name.clone(),
             host_token.clone(),
             clean_pass,
+            mode,
+            clean_live,
         )));
 
         self.rooms.write().await.insert(room_id.clone(), room);
@@ -246,5 +352,7 @@ pub fn new_peer_telemetry(peer_id: String, name: String, role: PeerRole) -> Peer
         status: SyncStatus::Calibrating,
         local_file_matched: None,
         ready_seq: 0,
+        is_media_provider: false,
+        user_ready: false,
     }
 }

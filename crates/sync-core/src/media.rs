@@ -25,6 +25,15 @@ pub fn compute_media_fingerprint(file_size: u64, head: &[u8], tail: &[u8]) -> St
 /// Supports Matroska (`.mkv`, `.mka`, `.mpk`, `.webm`), ISO-BMFF (`.mp4`, `.m4v`, `.mov`),
 /// Ogg (`.ogv`, `.ogg`), AVI (`.avi`), MPEG-TS, MP3, FLAC, WAV.
 pub fn inspect_media_header(file_name: &str, header_bytes: &[u8]) -> MediaInspection {
+    inspect_media_slices(file_name, header_bytes, &[])
+}
+
+/// Inspect both header and tail bytes (important for MP4 files whose `moov` atom sits at the end!).
+pub fn inspect_media_slices(
+    file_name: &str,
+    header_bytes: &[u8],
+    tail_bytes: &[u8],
+) -> MediaInspection {
     let ext = file_name
         .rsplit('.')
         .next()
@@ -42,14 +51,44 @@ pub fn inspect_media_header(file_name: &str, header_bytes: &[u8]) -> MediaInspec
         } else {
             "Matroska (MKV / EBML)".into()
         };
-        // Chrome/Edge play MKV reliably when served as video/webm if codecs are supported!
-        info.mime_type = "video/webm".into();
+        // Use video/x-matroska for MKV (enables Chromium's full Matroska demuxer for H.264/AAC/FLAC)
+        // and video/webm strictly for WebM.
+        info.mime_type = if is_webm {
+            "video/webm".into()
+        } else {
+            "video/x-matroska".into()
+        };
         detect_mkv_codecs(header_bytes, &mut info);
     } else if header_bytes.len() >= 12 && &header_bytes[4..8] == b"ftyp" {
         let brand = String::from_utf8_lossy(&header_bytes[8..12]).to_string();
-        info.container = format!("MP4 / ISO-BMFF ({})", brand.trim());
+        let brand_trim = brand.trim();
+        let is_mov = brand_trim.eq_ignore_ascii_case("qt") || ext == "mov";
+        info.container = if is_mov {
+            format!("QuickTime / MOV ({})", brand_trim)
+        } else {
+            format!("MP4 / ISO-BMFF ({})", brand_trim)
+        };
         info.mime_type = "video/mp4".into();
-        detect_mp4_codecs(header_bytes, &mut info);
+        detect_mp4_codecs(header_bytes, &mut info, is_mov);
+        if !tail_bytes.is_empty() {
+            detect_mp4_codecs(tail_bytes, &mut info, is_mov);
+        }
+        if is_mov {
+            info.firefox_native_likely = false;
+            if info.needs_audio_transcode {
+                info.notes.push(
+                    "Áudio QuickTime (PCM/ALAC/AC-3) detectado no .MOV: navegadores podem ficar sem som no stream direto. O CineSync ativa automaticamente o Modo Universal (HLS + AAC) no servidor.".into(),
+                );
+            } else {
+                info.notes.push(
+                    "Container QuickTime (.MOV): o Firefox usa automaticamente o Modo Universal (HLS + AAC) quando servido pelo Host para garantir som e vídeo perfeitos.".into(),
+                );
+            }
+        } else if info.needs_audio_transcode {
+            info.notes.push(
+                "Áudio não nativo (AC-3/PCM/ALAC) detectado: o CineSync ativa automaticamente o Modo Universal (HLS + AAC) para sair som em todos os navegadores.".into(),
+            );
+        }
     } else if header_bytes.len() >= 4 && &header_bytes[0..4] == b"OggS" {
         info.container = "Ogg".into();
         info.mime_type = "video/ogg".into();
@@ -78,7 +117,7 @@ pub fn inspect_media_header(file_name: &str, header_bytes: &[u8]) -> MediaInspec
         match ext.as_str() {
             "mkv" | "mpk" | "mka" => {
                 info.container = format!("Matroska (.{})", ext);
-                info.mime_type = "video/webm".into();
+                info.mime_type = "video/x-matroska".into();
                 info.chrome_native_likely = true;
                 info.firefox_native_likely = false;
             }
@@ -88,11 +127,17 @@ pub fn inspect_media_header(file_name: &str, header_bytes: &[u8]) -> MediaInspec
                 info.chrome_native_likely = true;
                 info.firefox_native_likely = true;
             }
-            "mp4" | "m4v" | "mov" => {
-                info.container = format!("MP4/MOV (.{})", ext);
+            "mp4" | "m4v" => {
+                info.container = format!("MP4 (.{})", ext);
                 info.mime_type = "video/mp4".into();
                 info.chrome_native_likely = true;
                 info.firefox_native_likely = true;
+            }
+            "mov" => {
+                info.container = "QuickTime / MOV (.mov)".into();
+                info.mime_type = "video/mp4".into();
+                info.chrome_native_likely = true;
+                info.firefox_native_likely = false;
             }
             "mp3" => {
                 info.container = "MP3 Audio".into();
@@ -202,40 +247,55 @@ fn detect_mkv_codecs(bytes: &[u8], info: &mut MediaInspection) {
     }
 }
 
-fn detect_mp4_codecs(bytes: &[u8], info: &mut MediaInspection) {
+fn detect_mp4_codecs(bytes: &[u8], info: &mut MediaInspection, is_mov: bool) {
     let v_tags: &[(&[u8], &str)] = &[
         (b"avc1", "H.264 / AVC"),
         (b"hvc1", "H.265 / HEVC"),
         (b"hev1", "H.265 / HEVC"),
         (b"vp09", "VP9"),
         (b"av01", "AV1"),
+        (b"apch", "Apple ProRes"),
+        (b"apcn", "Apple ProRes"),
+        (b"apcs", "Apple ProRes"),
+        (b"apco", "Apple ProRes"),
     ];
     for (tag, name) in v_tags {
         if contains_bytes(bytes, tag) && !info.video_codecs.iter().any(|x| x == name) {
             info.video_codecs.push((*name).into());
         }
     }
-    let a_tags: &[(&[u8], &str, bool)] = &[
-        (b"mp4a", "AAC", false),
-        (b"Opus", "Opus", false),
-        (b"ac-3", "AC-3", true),
-        (b"ec-3", "E-AC-3", true),
+    let a_tags: &[(&[u8], &str)] = &[
+        (b"mp4a", "AAC"),
+        (b"Opus", "Opus"),
+        (b".mp3", "MP3"),
+        (b"ac-3", "AC-3"),
+        (b"ec-3", "E-AC-3"),
+        (b"sowt", "PCM (QuickTime)"),
+        (b"twos", "PCM (QuickTime)"),
+        (b"lpcm", "LPCM (QuickTime)"),
+        (b"in24", "PCM 24-bit"),
+        (b"in32", "PCM 32-bit"),
+        (b"fl32", "PCM Float"),
+        (b"fl64", "PCM Float"),
+        (b"alac", "ALAC"),
+        (b"ima4", "IMA4 ADPCM"),
+        (b"ulaw", "u-law PCM"),
+        (b"alaw", "a-law PCM"),
     ];
-    let mut bad = false;
-    let mut good = false;
-    for (tag, name, needs) in a_tags {
+    for (tag, name) in a_tags {
         if contains_bytes(bytes, tag) && !info.audio_codecs.iter().any(|x| x == name) {
             info.audio_codecs.push((*name).into());
-            if *needs {
-                bad = true;
-            } else {
-                good = true;
-            }
         }
     }
-    info.needs_audio_transcode = bad && !good;
-    info.chrome_native_likely = !info.needs_audio_transcode;
-    info.firefox_native_likely = !info.needs_audio_transcode
+    let is_browser_safe_audio = |name: &str| matches!(name, "AAC" | "Opus" | "MP3" | "FLAC" | "Vorbis");
+    let has_good = info.audio_codecs.iter().any(|c| is_browser_safe_audio(c));
+    let has_bad = info.audio_codecs.iter().any(|c| !is_browser_safe_audio(c));
+    info.needs_audio_transcode = info.needs_audio_transcode || (has_bad && !has_good);
+    let has_prores = info.video_codecs.iter().any(|c| c.contains("ProRes"));
+    info.chrome_native_likely = !info.needs_audio_transcode && !has_prores;
+    info.firefox_native_likely = !is_mov
+        && !info.needs_audio_transcode
+        && !has_prores
         && !info.video_codecs.iter().any(|c| c.contains("HEVC"));
 }
 
@@ -279,6 +339,87 @@ pub fn srt_to_webvtt(srt: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Shift every WebVTT cue timestamp by `offset_ms` (positive delays subtitles, negative advances them).
+/// Preserves headers, cue identifiers, text formatting, and trailing cue settings (e.g. `align:center`).
+pub fn shift_webvtt_timestamps(vtt: &str, offset_ms: f64) -> String {
+    if !offset_ms.is_finite() || offset_ms.abs() < 0.5 {
+        return vtt.to_string();
+    }
+    let normalized = vtt.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len() + 32);
+
+    for line in normalized.lines() {
+        if let Some(shifted) = shift_vtt_timing_line(line, offset_ms) {
+            out.push_str(&shifted);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn shift_vtt_timing_line(line: &str, offset_ms: f64) -> Option<String> {
+    let (left, right_all) = line.split_once("-->")?;
+    let start_ms = parse_vtt_timestamp_ms(left.trim())?;
+    let right_trimmed = right_all.trim();
+    let (end_tok, rest) = match right_trimmed.find(|c: char| c.is_ascii_whitespace()) {
+        Some(idx) => (&right_trimmed[..idx], &right_trimmed[idx..]),
+        None => (right_trimmed, ""),
+    };
+    let end_ms = parse_vtt_timestamp_ms(end_tok)?;
+
+    let new_start = (start_ms + offset_ms).max(0.0);
+    let mut new_end = (end_ms + offset_ms).max(0.0);
+    if new_end <= new_start && end_ms > start_ms {
+        new_end = new_start + 50.0;
+    }
+
+    Some(format!(
+        "{} --> {}{}",
+        format_vtt_timestamp_ms(new_start),
+        format_vtt_timestamp_ms(new_end),
+        rest
+    ))
+}
+
+fn parse_vtt_timestamp_ms(tok: &str) -> Option<f64> {
+    let clean = tok.trim().replace(',', ".");
+    let parts: Vec<&str> = clean.split(':').collect();
+    let (h, m, s_part) = match parts.len() {
+        3 => (
+            parts[0].parse::<u64>().ok()?,
+            parts[1].parse::<u64>().ok()?,
+            parts[2],
+        ),
+        2 => (0u64, parts[0].parse::<u64>().ok()?, parts[1]),
+        _ => return None,
+    };
+    let (sec, ms) = match s_part.split_once('.') {
+        Some((s, frac)) => {
+            let s_val = s.parse::<u64>().ok()?;
+            let mut frac_norm = frac.chars().take(3).collect::<String>();
+            while frac_norm.len() < 3 {
+                frac_norm.push('0');
+            }
+            let ms_val = frac_norm.parse::<u64>().ok()?;
+            (s_val, ms_val)
+        }
+        None => (s_part.parse::<u64>().ok()?, 0u64),
+    };
+    Some(((h * 3600 + m * 60 + sec) * 1000 + ms) as f64)
+}
+
+fn format_vtt_timestamp_ms(ms_f: f64) -> String {
+    let total_ms = ms_f.max(0.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_secs = total_ms / 1000;
+    let s = total_secs % 60;
+    let m = (total_secs / 60) % 60;
+    let h = total_secs / 3600;
+    format!("{:02}:{:02}:{:02}.{:03}", h, m, s, ms)
 }
 
 /// Returns true if a file extension looks like a supported media file.
@@ -470,4 +611,67 @@ fn extract_yt_start_secs(query: &str) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Parse an optional Twitch channel URL or YouTube Live URL into `(provider_label, iframe_embed_url)`.
+/// `parent_host` is required by Twitch's player embed policy (e.g. `127.0.0.1` or `xyz.trycloudflare.com`).
+pub fn parse_live_embed_url(raw: &str, parent_host: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(RemoteMediaLink::YouTube { video_id, .. }) = parse_remote_media_link(trimmed) {
+        return Some((
+            "YouTube Live".into(),
+            format!("https://www.youtube.com/embed/{}?autoplay=0&rel=0", video_id),
+        ));
+    }
+
+    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.contains("twitch.tv") {
+        format!("https://{}", trimmed)
+    } else {
+        return None;
+    };
+
+    let without_scheme = normalized
+        .strip_prefix("https://")
+        .or_else(|| normalized.strip_prefix("http://"))?;
+    let (host_port, path_and_query) = match without_scheme.find('/') {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+        None => (without_scheme, ""),
+    };
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host == "twitch.tv" || host.ends_with(".twitch.tv") {
+        let path = path_and_query
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let channel = path.split('/').next().unwrap_or("").trim();
+        if !channel.is_empty()
+            && channel
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            let parent = if parent_host.trim().is_empty() {
+                "localhost"
+            } else {
+                parent_host.trim()
+            };
+            return Some((
+                format!("Twitch ({})", channel),
+                format!(
+                    "https://player.twitch.tv/?channel={}&parent={}&muted=false",
+                    channel, parent
+                ),
+            ));
+        }
+    }
+    None
 }

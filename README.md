@@ -16,6 +16,9 @@ O **CineSync WASM** transforma o seu próprio PC em um servidor local leve escri
 - **Qualidade original** (streaming direto do seu PC, modo arquivo local com zero banda, YouTube oficial ou proxy do Google Drive).
 - **Sincronia em milissegundos**: relógio estilo NTP, pré-buffer configurável (padrão **15s** carregados em todos antes do Play), download contínuo em 2º plano e controlador PLL suave que ajusta micro-desvios sem engasgos no áudio.
 - **Laboratório para Chamada de Áudio**: compensação individual para fone Bluetooth/TV (`-500ms` a `+500ms`), pulso audiovisual Bip + Flash, detector acústico de palma/voz via microfone em WASM e teste de reação sincronizada.
+- **Compatibilidade Universal (Desktop, Celular e Smart TV)**: funciona em **Chrome, Firefox, Brave, Linux, Android, iOS/Safari** e **Smart TVs modernas (2020+)** via streaming adaptativo **HLS fMP4 + AAC** (`hls.js` embutido offline + HLS nativo) e **Modo TV (`/tv`)** com baixo consumo de RAM e controle remoto.
+- **Multi-Áudio e Legendas Sincronizadas**: o **Host escolhe o canal de áudio** (ex.: Português, Inglês, Japonês) para a sala inteira; **cada participante liga/desliga ou escolhe sua legenda** (embutida no `.mkv` ou `.srt`/`.vtt`/`.ass` externa) individualmente, e o **Host pode sincronizar o tempo da legenda** (`-2s` a `+2s`) em tempo real para todos.
+- **Modo Streamer (Twitch / YouTube Live)**: o Streamer cria a sala sem overlay intrusivo no OBS, dispara o sinal e fala *"JÁ!"* ou *"BOTÃO!"* na live; os viewers clicam em 1 botão ao ouvir na transmissão e **todos os viewers ficam sincronizados entre si e com a reação do Streamer** (com linha do tempo atrasada: se o Streamer pausar ou avançar, os viewers pausam/avançam exatamente após o delay da live). O Streamer também pode **autorizar outra pessoa da sala para enviar ou streamar o vídeo**, e qualquer participante tem sempre a opção de **baixar o arquivo 1 vez** (`↓ Baixar 1x` ou pré-carregamento 100% em buffer local).
 - **Modo Player limpo em nova aba**: abra apenas o vídeo em tela cheia com Play/Pause, Legendas, Volume e Tela inteira.
 - **Convidados não instalam nada**: basta abrir o link no navegador.
 
@@ -50,20 +53,22 @@ Apenas a pessoa que vai criar a sala (**Host**) baixa o executável. Os amigos (
    ```
 4. O executável `cinesync` é **100% estático (`musl`)** e já tem o frontend WebAssembly embutido — funciona em Ubuntu, Debian, Arch, Fedora, Mint e SteamOS sem instalar dependências extras.
 
-### Precisa instalar o `cloudflared` para gerar o Link de Convite?
+### Precisa instalar `cloudflared` ou `ffmpeg` no computador?
 
 **Não precisa instalar nada no seu computador!**
 
-- **Se você baixou o pacote pronto na aba Releases** (`CineSync-Windows-x64.zip` ou `CineSync-Linux-x64.tar.gz`): o executável portátil oficial do `cloudflared` **já vem dentro da pasta** ao lado do `cinesync` — é só clicar em `Link de Convite`.
-- **Se você baixou só o executável + script (`.bat` / `.sh`) ou clonou o repositório**: na primeira execução, o próprio script **verifica automaticamente** se o `cloudflared` existe na pasta (ou no PATH) e, se faltar, baixa a versão portátil oficial direto do GitHub da Cloudflare para dentro da pasta do CineSync (sem precisar de permissão de administrador nem alterar o sistema).
-- **Mesma rede Wi-Fi (LAN) ou sem `cloudflared`**: para assistir na mesma rede local o `cloudflared` nem é necessário; além disso, se o download falhar, o servidor possui fallback automático via túnel `ssh` (`localhost.run`).
+- **`cloudflared` (Link de Convite externo)**: já vem incluso nos pacotes prontos (`CineSync-Windows-x64.zip` / `CineSync-Linux-x64.tar.gz`), e se faltar o script `.bat`/`.sh` baixa automaticamente a versão portátil oficial (com fallback via `ssh`).
+- **`ffmpeg` + `ffprobe` portáteis (Compatibilidade Universal)**: na primeira execução, os scripts `Iniciar_Servidor.bat` / `iniciar_servidor.sh` exibem um aviso e **baixam automaticamente** os executáveis portáteis `ffmpeg` e `ffprobe` para a própria pasta do CineSync (sem alterar o sistema). Eles habilitam:
+  - Reprodução de `.mkv` no **Firefox, iOS/Safari, Brave, Linux e Smart TVs** (via remux HLS fMP4 com mínimo uso de CPU);
+  - **Troca de canal de áudio** pelo Host (filmes dublados/dual-audio) e **extração automática de legendas embutidas** em `.mkv`/`.mp4`.
+  - Caso o download seja ignorado ou falhe, o modo direto HTTP Range continua funcionando normalmente para `.mp4` e Chrome/Edge/Brave.
 - **Segurança do link temporário**: o túnel HTTPS gerado (`https://....trycloudflare.com`) é temporário e **só existe enquanto a janela do servidor estiver aberta** — ao fechar o terminal (`Ctrl+C`), o link para de funcionar imediatamente.
 
-### Como os convidados entram
+### Como os convidados entram (PC, Celular ou Smart TV)
 
-1. Abra o link recebido no Chrome, Edge ou Firefox.
-2. Digite um apelido e clique em **Entrar na Sala**.
-3. Opcional: clique em **Abrir Player ↗** para assistir em uma aba limpa apenas com o player.
+1. **PC ou Celular (Android / iOS)**: abra o link recebido no Chrome, Firefox, Brave ou Safari, digite um apelido e clique em **Entrar na Sala**.
+2. **Smart TV pelo navegador** *(Android TV, Fire TV, Samsung Tizen 5.5+, LG webOS 5+, Xbox)*: abra `http://<IP-DO-HOST>:3000/tv` (ou `<link-publico>/tv`) para entrar pelo **Modo TV** com seleção por controle remoto, baixo uso de memória e compensação rápida de atraso de áudio da TV.
+3. Opcional no PC: clique em **Abrir Player ↗** para assistir em uma aba limpa apenas com o player.
 
 ### Formas de carregar um filme/vídeo (como Host)
 
@@ -99,3 +104,6 @@ cargo test -p sync-core -p sync-server
 # Empacotar executável Windows + Linux localmente (Windows PowerShell)
 .\Empacotar_Release.bat
 ```
+
+### Publicar a página explicativa no GitHub Pages
+Depois de subir este repositório para o GitHub, vá em **Settings → Pages → Source: Deploy from a branch → Branch `main` / pasta `/docs`** para publicar automaticamente [`docs/index.html`](docs/index.html) como site do projeto.

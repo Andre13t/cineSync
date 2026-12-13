@@ -14,6 +14,9 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__cinesyncPrefetch"], js_name = setYield)]
     pub fn set_yield(should_yield: bool);
 
+    #[wasm_bindgen(js_namespace = ["window", "__cinesyncPrefetch"], js_name = setFastMode)]
+    pub fn set_fast_mode(fast: bool);
+
     #[wasm_bindgen(js_namespace = ["window", "__cinesyncPrefetch"], js_name = isActive)]
     pub fn is_active() -> bool;
 
